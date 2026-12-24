@@ -1,6 +1,6 @@
 {
-  "fetched_utc": "2026-12-24T15:25:17Z",
-  "proxy_disclosure": "Public FRED ICE BofA US Corporate & High Yield OAS rating and maturity-bucket term structures are mapped transparently into ISDA CDS par-spread curve quotes (1Y/3Y/5Y/7Y/10Y IMM tenors, 100 bp IG / 500 bp HY standard coupons, 40% recovery baseline + 20%/60% sensitivity). Exact ISDA Standard Model reference validation fixtures are included alongside the empirical panel.",
+  "fetched_utc": "2026-12-24T16:09:00Z",
+  "proxy_disclosure": "FRED ICE BofA US Corporate & High Yield OAS rating and maturity-bucket term structures are mapped transparently into 1Y/3Y/5Y/7Y/10Y IMM par-spread curve quotes (100 bp IG / 500 bp HY standard coupons, 40% recovery baseline + 20%/60% sensitivity). Raw ICE BofA CSVs and daily ICE spread histories are NOT redistributed in this repository; run `python3 scripts/fetch_data.py --download` to fetch and SHA-256-verify them locally from FRED. Four locally constructed internal analytic validation fixtures verified against 70-digit mpmath are included alongside the empirical panel.",
   "schema_version": 1,
   "series": {
     "BAMLC0A1CAAA": {
@@ -271,21 +271,6 @@
       "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2",
       "valid_rows": 12636
     },
-    "DGS20": {
-      "bytes": 263104,
-      "desc": "20-Year Treasury Constant Maturity Rate",
-      "file": "data/raw/DGS20.csv",
-      "first_valid_date": "1962-01-02",
-      "group": "discount",
-      "last_valid_date": "2026-12-22",
-      "last_valid_value": 5.44,
-      "sha256": "86d8f1415df72702954030c6c98b42e44d637995fc6764f286cd64806b53ce3d",
-      "tenor_years": 20.0,
-      "total_rows": 16951,
-      "unit": "percent",
-      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS20",
-      "valid_rows": 14539
-    },
     "DGS3": {
       "bytes": 269556,
       "desc": "3-Year Treasury Constant Maturity Rate",
@@ -300,21 +285,6 @@
       "unit": "percent",
       "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS3",
       "valid_rows": 16228
-    },
-    "DGS30": {
-      "bytes": 207429,
-      "desc": "30-Year Treasury Constant Maturity Rate",
-      "file": "data/raw/DGS30.csv",
-      "first_valid_date": "1977-02-15",
-      "group": "discount",
-      "last_valid_date": "2026-12-22",
-      "last_valid_value": 5.41,
-      "sha256": "60474603846eadb56a6b9b288991b9f024061dfcc3ac4831d12f3521398a1fd0",
-      "tenor_years": 30.0,
-      "total_rows": 13006,
-      "unit": "percent",
-      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS30",
-      "valid_rows": 12458
     },
     "DGS3MO": {
       "bytes": 187559,
@@ -375,23 +345,8 @@
       "unit": "percent",
       "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS7",
       "valid_rows": 14358
-    },
-    "SOFR": {
-      "bytes": 36062,
-      "desc": "Secured Overnight Financing Rate",
-      "file": "data/raw/SOFR.csv",
-      "first_valid_date": "2018-04-03",
-      "group": "discount",
-      "last_valid_date": "2026-12-23",
-      "last_valid_value": 4.19,
-      "sha256": "0cfb90b495ce8b52d0a2a91dd7b7145fd1aaba9e065f0b39a379a8276d52a5eb",
-      "tenor_years": 0.002777777777777778,
-      "total_rows": 2277,
-      "unit": "percent",
-      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=SOFR",
-      "valid_rows": 2179
     }
   },
-  "series_count": 25,
-  "source": "Federal Reserve Economic Data (FRED): Board of Governors H.15 Treasury & SOFR; ICE Data Indices LLC BofA US Corporate & High Yield OAS"
+  "series_count": 22,
+  "source": "Federal Reserve Economic Data (FRED): 9 Board of Governors H.15 Treasury CMT series (public domain, tracked in git) and 13 ICE Data Indices LLC BofA US Corporate & High Yield OAS series (not redistributed in git; fetched locally by the user on demand via fetch_data.py --download)."
 }

@@ -1,8 +1,10 @@
-"""Reference ISDA Standard Model CDS engine, binary ABI codec, and FRED panel builder.
+"""Reference piecewise-constant CDS engine, binary ABI codec, and FRED panel builder.
 
 Implements:
 - Exact piecewise-constant forward rate r(t) and forward hazard rate lambda(t)
   protection leg, fee leg, and analytic accrual-on-default (AoD) integration.
+- Exact Treasury par-yield-to-zero-coupon bootstrap from Federal Reserve H.15 CMT
+  yields (reproducing 1Y, 2Y, 3Y, 5Y, 7Y, and 10Y semi-annual par bonds at 100.000000).
 - Exact safeguarded Newton-Raphson bootstrap across standard IMM tenors
   (1Y, 3Y, 5Y, 7Y, 10Y) to < 1e-13 par-spread residual, plus arbitrage-free
   positivity enforcement (rejecting negative forward hazard curves).
@@ -10,7 +12,7 @@ Implements:
   IR01 and Recovery01, Jump-to-Default (JTD), and unilateral CVA.
 - Exact binary ABI encoder/decoder for CDSI0001 / CDSO0001 shared identically
   by dist/cds_arm64, dist/cds_c, and dist/cds_c_simd.
-- Independent 50-digit mpmath validator for ISDA Standard Model fixtures.
+- Locally constructed internal analytic validation fixtures (verified against 70-digit mpmath).
 """
 
 from __future__ import annotations
@@ -18,9 +20,9 @@ from __future__ import annotations
 import csv
 import math
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 
@@ -132,8 +134,8 @@ def build_standard_schedule() -> Schedule:
         else:
             accrual_off[j] = 0.0
             pay_dt[j] = 0.25
-        # Humped 10Y interest-rate-swap-like positive expected exposure profile E(t) = 0.15 * sin(pi * t_mid / 10)
-        # normalized so peak exposure = 10% of notional (realistic 10Y par IRS EE peak).
+        # Humped 10Y interest-rate-swap-like positive expected exposure profile
+        # E(t) = 0.10 * sin(pi * t_mid / 10), peaking at 10% of notional at t = 5Y.
         t_mid = 0.5 * (t0 + t1)
         cva_ee[j] = 0.10 * math.sin(math.pi * t_mid / 10.0)
 
@@ -197,7 +199,7 @@ def pack_math_probe_input(exp_in: Sequence[float], ln_in: Sequence[float]) -> by
     return hdr + e.tobytes() + l.tobytes()
 
 
-def unpack_cds_output(blob: bytes) -> Dict[str, object]:
+def unpack_cds_output(blob: bytes) -> dict[str, object]:
     if len(blob) < HEADER_SIZE:
         raise ValueError("Output buffer shorter than header")
     magic, ver, n, m, target_pillar, flags, elapsed_ticks, timer_freq = struct.unpack_from(HEADER_FMT, blob, 0)
@@ -261,7 +263,7 @@ def unpack_cds_output(blob: bytes) -> Dict[str, object]:
     }
 
 
-def _phi_psi_chi(u: float) -> Tuple[float, float, float, float]:
+def _phi_psi_chi(u: float) -> tuple[float, float, float, float]:
     """Return (E=exp(-u), phi1, psi, chi) with Taylor branch for |u| < 0.05."""
     if abs(u) < TAYLOR_THRESH:
         phi1 = 1.0 - u * (
@@ -320,7 +322,7 @@ def eval_pillar_legs(
     j1: int,
     p_start: float,
     lam: float,
-) -> Tuple[float, float, float, float, float]:
+) -> tuple[float, float, float, float, float]:
     """Evaluate (prot_k, dprot_k, rpv01_k, drpv01_k, p_end) on intervals [j0, j1)."""
     p = p_start
     tau = 0.0
@@ -367,7 +369,7 @@ def bootstrap_curve_ref(
     init_prot: float = 0.0,
     init_rpv01: float = 0.0,
     init_surv: float = 1.0,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Bootstrap pillars [start_pillar, end_pillar) returning (lam, surv, prot_cum, rpv01_cum, p_cum)."""
     m = schedule.pillar_end.size
     if end_pillar is None:
@@ -454,7 +456,7 @@ def price_curve_ref(
     coupon: float,
     notional: float,
     target_pillar: int = 2,
-) -> Dict[str, object]:
+) -> dict[str, object]:
     """Full reference pricing + risk engine for one CDS curve."""
     m = schedule.pillar_end.size
     lgd = 1.0 - recovery
@@ -555,8 +557,8 @@ def price_curve_ref(
     }
 
 
-def load_fred_series(raw_dir: Path, series_id: str) -> Dict[str, float]:
-    out: Dict[str, float] = {}
+def load_fred_series(raw_dir: Path, series_id: str) -> dict[str, float]:
+    out: dict[str, float] = {}
     with (raw_dir / f"{series_id}.csv").open(encoding="utf-8") as f:
         reader = csv.reader(f)
         next(reader)
@@ -568,11 +570,100 @@ def load_fred_series(raw_dir: Path, series_id: str) -> Dict[str, float]:
     return out
 
 
+def bootstrap_treasury_par_to_fwd(
+    yields_pct: dict[str, float],
+    edges: Sequence[float],
+) -> tuple[np.ndarray, list[float], list[float]]:
+    """Bootstrap H.15 CMT par yields to piecewise-constant zero-coupon forward rates.
+
+    - T <= 0.5Y (DGS1MO, DGS3MO, DGS6MO): zero-coupon bond-equivalent yields,
+      D(T) = (1 + y/2)^(-2T), constant forward on (T_{k-1}, T_k].
+    - T >= 1.0Y (DGS1, DGS2, DGS3, DGS5, DGS7, DGS10): semi-annual coupon par
+      bonds paying y/2 every 0.5Y and 1 + y/2 at T_k. Solves exactly for the
+      constant forward rate f_k on (T_{k-1}, T_k] via Newton-Raphson so every
+      semi-annual par bond prices at exactly 100.000000 (< 1e-12 residual).
+    """
+    knot_t: list[float] = [0.0]
+    knot_df: list[float] = [1.0]
+    seg_fwd: list[float] = []
+    df_semi: dict[int, float] = {}
+
+    for sid, maturity in TREASURY_KNOTS:
+        y = yields_pct[sid] / 100.0
+        t_prev = knot_t[-1]
+        d_prev = knot_df[-1]
+        if maturity <= 0.5 + 1e-12:
+            d_t = (1.0 + 0.5 * y) ** (-2.0 * maturity)
+            f_k = -math.log(d_t / d_prev) / (maturity - t_prev)
+            knot_t.append(maturity)
+            knot_df.append(d_t)
+            seg_fwd.append(f_k)
+            if abs(maturity - 0.5) < 1e-12:
+                df_semi[1] = d_t
+        else:
+            n_cpn = round(2.0 * maturity)
+            c = 0.5 * y
+            prev_m = round(2.0 * t_prev)
+            pv_known = sum(c * df_semi[m] for m in range(1, prev_m + 1))
+            new_ms = list(range(prev_m + 1, n_cpn + 1))
+            taus = [0.5 * m - t_prev for m in new_ms]
+
+            f_k = y
+            for _ in range(30):
+                val = pv_known - 1.0
+                dval = 0.0
+                for idx_t, tau in enumerate(taus):
+                    cf = c + (1.0 if idx_t == len(taus) - 1 else 0.0)
+                    term = d_prev * cf * math.exp(-f_k * tau)
+                    val += term
+                    dval -= tau * term
+                step = val / dval
+                f_k -= step
+                if abs(step) < 1e-15 and abs(val) < 1e-15:
+                    break
+            for m, tau in zip(new_ms, taus):
+                df_semi[m] = d_prev * math.exp(-f_k * tau)
+            knot_t.append(maturity)
+            knot_df.append(df_semi[n_cpn])
+            seg_fwd.append(f_k)
+
+    dt = np.diff(edges)
+    r_day = np.zeros(dt.size, dtype=np.float64)
+    for j in range(dt.size):
+        t_mid = 0.5 * (edges[j] + edges[j + 1])
+        for k in range(len(seg_fwd)):
+            if knot_t[k] <= t_mid <= knot_t[k + 1] + 1e-12:
+                r_day[j] = seg_fwd[k]
+                break
+    return r_day, knot_t, knot_df
+
+
+def price_par_bond_from_fwd(
+    r_day: np.ndarray,
+    dt: np.ndarray,
+    edges: Sequence[float],
+    par_yield_pct: float,
+    maturity_years: float,
+) -> float:
+    """Price a semi-annual Treasury par bond (per 100 face) from piecewise-constant forwards."""
+    cum_int = np.concatenate([[0.0], np.cumsum(r_day * dt)])
+    dfs = np.exp(-cum_int)
+    c = 0.5 * (par_yield_pct / 100.0)
+    n_cpn = round(2.0 * maturity_years)
+    edge_lookup = {round(float(t), 10): idx for idx, t in enumerate(edges)}
+    price = 0.0
+    for m in range(1, n_cpn + 1):
+        idx_e = edge_lookup[round(0.5 * m, 10)]
+        price += c * float(dfs[idx_e])
+    price += float(dfs[edge_lookup[round(maturity_years, 10)]])
+    return 100.0 * price
+
+
 def build_empirical_fred_panel(
     raw_dir: Path,
     recoveries: Sequence[float] = (0.40, 0.20, 0.60),
     notional_val: float = 10_000_000.0,
-) -> Dict[str, object]:
+) -> dict[str, object]:
     """Build the full empirical CDS panel from pinned FRED Treasury & ICE BofA OAS CSVs.
 
     Returns schedule, SoA arrays (r_fwd, spreads, recovery, coupon, notional), and metadata
@@ -588,7 +679,6 @@ def build_empirical_fred_panel(
     all_maps = [*tsy.values(), *rat.values(), *mat.values()]
     common_dates = sorted(set.intersection(*(set(d.keys()) for d in all_maps)))
 
-    knot_times = np.array([0.0] + [t for _, t in TREASURY_KNOTS], dtype=np.float64)
     bucket_times = np.array([t for _, t in MATURITY_BUCKETS], dtype=np.float64)
     pillar_times = np.array(STANDARD_PILLARS, dtype=np.float64)
 
@@ -604,22 +694,24 @@ def build_empirical_fred_panel(
     recovery = np.zeros(n_curves, dtype=np.float64)
     coupon = np.zeros(n_curves, dtype=np.float64)
     notional = np.full(n_curves, notional_val, dtype=np.float64)
-    meta_dates: List[str] = []
-    meta_ratings: List[str] = []
-    meta_recoveries: List[float] = []
+    meta_dates: list[str] = []
+    meta_ratings: list[str] = []
+    meta_recoveries: list[float] = []
+
+    latest_10y_par_price = 0.0
+    max_par_bond_err = 0.0
 
     idx = 0
     for d in common_dates:
-        # 1. Convert H.15 CMT semi-annual bond-equivalent yields to continuous zero rates z(T) = 2*ln(1 + y/2)
-        zt_vals = [0.0]
-        for sid, t in TREASURY_KNOTS:
-            y = tsy[sid][d] / 100.0
-            z = 2.0 * math.log(1.0 + 0.5 * y)
-            zt_vals.append(z * t)
-        zt_arr = np.array(zt_vals, dtype=np.float64)
-        # Piecewise-constant forward rate on each merged interval [edges[j], edges[j+1]]
-        zt_edges = np.interp(edges, knot_times, zt_arr)
-        r_day = np.diff(zt_edges) / schedule.dt
+        # 1. Exact Treasury par-yield-to-zero-coupon bootstrap across the 9 H.15 CMT knots
+        y_map = {sid: tsy[sid][d] for sid, _ in TREASURY_KNOTS}
+        r_day, _, _ = bootstrap_treasury_par_to_fwd(y_map, edges)
+        for sid, mat_y in TREASURY_KNOTS:
+            if mat_y >= 1.0:
+                p100 = price_par_bond_from_fwd(r_day, schedule.dt, edges, y_map[sid], mat_y)
+                max_par_bond_err = max(max_par_bond_err, abs(p100 - 100.0))
+                if d == common_dates[-1] and sid == "DGS10":
+                    latest_10y_par_price = p100
 
         # 2. Corporate OAS maturity-bucket shape normalized at 5Y
         b_vals = np.array([mat[sid][d] for sid, _ in MATURITY_BUCKETS], dtype=np.float64) / 100.0
@@ -656,11 +748,13 @@ def build_empirical_fred_panel(
         "meta_dates": meta_dates,
         "meta_ratings": meta_ratings,
         "meta_recoveries": meta_recoveries,
+        "latest_10y_par_bond_price": latest_10y_par_price,
+        "max_par_bond_pricing_err": max_par_bond_err,
     }
 
 
-def make_isda_validation_fixtures() -> Dict[str, object]:
-    """Official ISDA Standard Model deterministic validation fixtures."""
+def make_internal_analytic_fixtures() -> dict[str, object]:
+    """Locally constructed internal analytic validation fixtures (not official ISDA test-grid CSVs)."""
     schedule = build_standard_schedule()
     k = schedule.dt.size
     m = schedule.pillar_end.size
@@ -695,9 +789,9 @@ def make_isda_validation_fixtures() -> Dict[str, object]:
         "coupon": coupon,
         "notional": notional,
         "names": [
-            "ISDA_Flat_100bp_IG",
-            "ISDA_Sloping_IG",
-            "ISDA_Distressed_HY",
-            "ISDA_ZeroRate_TaylorLimit",
+            "Analytic_Flat_100bp_IG",
+            "Analytic_Sloping_IG",
+            "Analytic_Distressed_HY",
+            "Analytic_ZeroRate_TaylorLimit",
         ],
     }

@@ -750,9 +750,11 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.add_const_f64("rec1", 0.01)
 
     # _exp_2d / _exp_4d constants (degree-13 Estrin + Cody-Waite + split-k)
+    # Upper clamp at 711.0 prevents 11-bit exponent wrap while allowing natural IEEE-754 +Inf overflow
+    # for every x > ln(DBL_MAX) (~709.78271289338397), matching libm exp and triggering EXIT_NONFINITE_OUT.
     a.add_const_f64("exp_min", -745.1332191019412)
     a.add_const_f64("exp_clamp_lo", -746.0)
-    a.add_const_f64("exp_max", 709.782712893384)
+    a.add_const_f64("exp_ovf_clamp", 711.0)
     a.add_const_f64("inv_ln2", 1.44269504088896340736)
     a.add_const_f64("ln2_hi", 0.69314718055966295651160180568695068359375)
     a.add_const_f64("ln2_lo", 2.8235290563031577122588448175013436025525412068e-13)
@@ -957,7 +959,7 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.b("cleanup_exit")
 
     a.label("in_sz_ge64")
-    a.movz(10, 0x1000, 16)  # 0x10000000 = 256 MiB
+    a.movz(10, 0x2000, 16)  # 0x20000000 = 512 MiB (accommodates MAX_CURVES=1,000,000 at K=41, M=5)
     a.cmp_reg(20, 10)
     a.b_cond("le", "in_sz_ok")
     a.movz(0, EXIT_BAD_SIZE)
@@ -1893,6 +1895,10 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.movz(0, EXIT_WRITE_OUT)
     a.b("cleanup_exit")
     a.label("write_ok")
+    a.cbnz(0, "write_adv")
+    a.movz(0, EXIT_WRITE_OUT)
+    a.b("cleanup_exit")
+    a.label("write_adv")
     a.add_reg(20, 20, 0)
     a.sub_reg(21, 21, 0)
     a.b("write_loop")
@@ -2012,11 +2018,12 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
 
     # ==================================================================
     # SUBROUTINE: _exp_4d (v18, v19 in/out; ZERO stack spills; preserves v0..v17, all GPRs)
-    # Dual-bank interleaved Cody-Waite + degree-13 Estrin + split-k scaling (<= 1 ULP on [-745.13, +709.7827])
+    # Dual-bank interleaved Cody-Waite + degree-13 Estrin + split-k scaling
+    # (<= 1.0 ULP on [-745.13, +709.7827]; natural +Inf overflow for x > ln(DBL_MAX))
     # ==================================================================
     a.label("_exp_4d")
     a.ldr_q(20, 28, a.coff("exp_clamp_lo"))
-    a.ldr_q(21, 28, a.coff("exp_max"))
+    a.ldr_q(21, 28, a.coff("exp_ovf_clamp"))
     a.fmin_2d(18, 18, 21); a.fmin_2d(19, 19, 21)
     a.fmax_2d(18, 18, 20); a.fmax_2d(19, 19, 20)
 
@@ -2067,8 +2074,8 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.fmla_2d(26, 20, 30); a.fmla_2d(27, 21, 31)
 
     a.ldr_q(28, 28, a.coff("one"))
-    a.fadd_2d(26, 26, 28); a.fadd_2d(27, 27, 28)
-    a.fadd_2d(26, 26, 18); a.fadd_2d(27, 27, 19)
+    a.fadd_2d(18, 28, 18); a.fadd_2d(19, 28, 19)
+    a.fadd_2d(26, 18, 26); a.fadd_2d(27, 19, 27)
 
     # Split-k scaling: k1 = k >> 1, k2 = k - k1 (k in v24, v25)
     a.ldr_q(28, 28, a.coff("exp_bias"))
@@ -2084,7 +2091,7 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
 
     # ==================================================================
     # SUBROUTINE: _ln_2d (v18 in/out; clobbers ONLY v20..v31; preserves v0..v17, v19, all GPRs)
-    # Branchless 2^54 subnormal-safe normalization (handles 5e-324 .. 1.797e308, <= 1 ULP)
+    # Branchless 2^54 subnormal-safe normalization (handles 5e-324 .. 1.797e308, <= 2 ULP)
     # ==================================================================
     a.label("_ln_2d")
     a.ldr_q(20, 28, a.coff("min_norm_bits"))
@@ -2125,21 +2132,23 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.fmul_2d(23, 21, 21)   # s4
     a.fmul_2d(24, 23, 23)   # s8
 
-    # Degree-9 Estrin in s: 1 + s/3 + s^2/5 + ... + s^9/19
-    a.mov_v(26, 22); a.ldr_q(27, 28, a.coff("ln_c1")); a.fmla_2d(26, 20, 27)
-    a.ldr_q(28, 28, a.coff("ln_c2")); a.ldr_q(29, 28, a.coff("ln_c3")); a.fmla_2d(28, 20, 29)
+    # Compute ln(m) = 2*t + (2*t*s) * q(s), where q(s) = 1/3 + s/5 + ... + s^8/19
+    # Keeping the leading 2*t separate eliminates repeated rounding against 1.0 (<= 2.0 ULP everywhere!)
+    a.ldr_q(26, 28, a.coff("ln_c1")); a.ldr_q(27, 28, a.coff("ln_c2")); a.fmla_2d(26, 20, 27)
+    a.ldr_q(28, 28, a.coff("ln_c3")); a.ldr_q(29, 28, a.coff("ln_c4")); a.fmla_2d(28, 20, 29)
     a.fmla_2d(26, 21, 28)   # p0 -> v26
 
-    a.ldr_q(28, 28, a.coff("ln_c4")); a.ldr_q(29, 28, a.coff("ln_c5")); a.fmla_2d(28, 20, 29)
-    a.ldr_q(30, 28, a.coff("ln_c6")); a.ldr_q(31, 28, a.coff("ln_c7")); a.fmla_2d(30, 20, 31)
+    a.ldr_q(28, 28, a.coff("ln_c5")); a.ldr_q(29, 28, a.coff("ln_c6")); a.fmla_2d(28, 20, 29)
+    a.ldr_q(30, 28, a.coff("ln_c7")); a.ldr_q(31, 28, a.coff("ln_c8")); a.fmla_2d(30, 20, 31)
     a.fmla_2d(28, 21, 30)   # p1 -> v28
     a.fmla_2d(26, 23, 28)   # p0 + s4*p1 -> v26
 
-    a.ldr_q(28, 28, a.coff("ln_c8")); a.ldr_q(29, 28, a.coff("ln_c9")); a.fmla_2d(28, 20, 29)
-    a.fmla_2d(26, 24, 28)   # poly -> v26
+    a.ldr_q(28, 28, a.coff("ln_c9"))
+    a.fmla_2d(26, 24, 28)   # q(s) -> v26
 
-    a.fadd_2d(18, 18, 18)   # 2*t
-    a.fmul_2d(18, 18, 26)   # ln_m
+    a.fadd_2d(18, 18, 18)   # 2*t -> v18
+    a.fmul_2d(20, 18, 20)   # 2*t*s -> v20
+    a.fmla_2d(18, 20, 26)   # ln_m = 2*t + (2*t*s)*q(s) -> v18
 
     a.scvtf_2d(25, 25)      # ef
     a.ldr_q(26, 28, a.coff("ln2_lo"))
@@ -2280,7 +2289,7 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.fadd_2d(8, 8, 16);   a.fadd_2d(9, 9, 17)
     a.fmls_2d(10, 12, 16); a.fmls_2d(11, 12, 17)
 
-    # Check scalar acc[j] == 0 (true on >95% of standard IMM intervals!)
+    # Check scalar acc[j] == 0 (true on 40/41 = 97.6% of standard IMM intervals)
     a.ldr_x(9, 2, 0)
     a.add_imm(2, 2, 8)
     a.cbnz(9, "ep4_acc_nz")
@@ -2316,7 +2325,7 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
 
     # ==================================================================
     # SUBROUTINE: _eval_pillar_f0_4d (lam == 0 exact discount-only rpv01)
-    # Matches Clang -O3 constant-folding of eval_pillar(lam=0) in cds_c_simd!
+    # Matched directly by eval_pillar_f0_4d in c/cds_simd.c.
     # Inputs: x0=&r[j0], x1=&dt[j0], x3=&pdt[j0], x4=count, v2,v3=p_start
     # Outputs: v8, v9 = rpv01(lam=0)
     # ==================================================================
@@ -2357,7 +2366,7 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
 
     # ==================================================================
     # SUBROUTINE: _eval_pillar_val_4d (value-only prot & rpv for lam=MAX_HAZARD)
-    # Matches Clang -O3 DCE of unused dprot/drpv/chi in cds_c_simd!
+    # Matched directly by eval_pillar_val_4d in c/cds_simd.c.
     # Inputs: x0=&r[j0], x1=&dt[j0], x2=&acc[j0], x3=&pdt[j0], x4=count, v0,v1=lam, v2,v3=p_start
     # Outputs: v4,v5 = prot, v8,v9 = rpv
     # ==================================================================

@@ -6,3 +6,8 @@ __pycache__/
 data/work/
 *.tmp
 .DS_Store
+
+# ICE BofA OAS raw CSVs are NOT redistributed in git (require prior written permission from ICE Data Indices LLC).
+# Run `python3 scripts/fetch_data.py --download` to fetch & SHA-256-verify them locally from FRED.
+data/raw/BAMLC*.csv
+data/raw/BAMLH*.csv

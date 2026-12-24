@@ -124,12 +124,16 @@ static int cds_io_open_and_load(const char *in_path, const char *out_path, CdsIo
     st->in_fd = in_fd;
 
     struct stat in_sb;
-    if (fstat(in_fd, &in_sb) != 0 || !S_ISREG(in_sb.st_mode) || in_sb.st_size < (off_t)sizeof(CdsInputHeader)) {
+    if (fstat(in_fd, &in_sb) != 0 || !S_ISREG(in_sb.st_mode)) {
         close(in_fd);
-        return (in_sb.st_size < (off_t)sizeof(CdsInputHeader)) ? EXIT_BAD_SIZE : EXIT_STAT_IN;
+        return EXIT_STAT_IN;
+    }
+    if (in_sb.st_size < (off_t)sizeof(CdsInputHeader)) {
+        close(in_fd);
+        return EXIT_BAD_SIZE;
     }
     size_t in_size = (size_t)in_sb.st_size;
-    if (in_size > (256ULL << 20)) {
+    if (in_size > (512ULL << 20)) {
         close(in_fd);
         return EXIT_BAD_SIZE;
     }
@@ -306,6 +310,12 @@ static int cds_io_write_and_close(CdsIoState *st, const void *out_buf, size_t ou
         ssize_t w = write(st->out_fd, p, left);
         if (w < 0) {
             if (errno == EINTR) continue;
+            munmap(st->in_buf, st->in_map_len);
+            close(st->out_fd);
+            close(st->in_fd);
+            return EXIT_WRITE_OUT;
+        }
+        if (w == 0) {
             munmap(st->in_buf, st->in_map_len);
             close(st->out_fd);
             close(st->in_fd);
