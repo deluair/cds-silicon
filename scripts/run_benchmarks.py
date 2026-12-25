@@ -19,7 +19,7 @@ import statistics
 import subprocess
 import sys
 import time
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import mpmath as mp
@@ -492,7 +492,7 @@ def main() -> int:
     solver_diag = measure_solver_diagnostics(panel, {"hazard": panel_haz})
 
     bench_receipt = {
-        "generated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),  # noqa: UP017
         "machine": {
             "cpu": cpu_brand(),
             "arch": platform.machine(),
@@ -611,7 +611,7 @@ def main() -> int:
     port_jtd = sum(r["jtd_usd"] for r in latest_40)
 
     empirical = {
-        "generated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),  # noqa: UP017
         "redistribution_note": (
             "Contains ONLY derived CDS model summary statistics and latest-date cross-section model outputs. "
             "Raw ICE BofA OAS CSVs and daily ICE spread histories are excluded from git; run "

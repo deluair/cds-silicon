@@ -146,6 +146,6 @@ python3 scripts/run_benchmarks.py
 python3 scripts/generate_charts.py
 
 echo "=== 8. Run Full Pytest Suite ==="
-pytest -v tests/test_cds_silicon.py
+python3 -m pytest -v tests/test_cds_silicon.py
 
 echo "=== ALL GATES PASSED ==="

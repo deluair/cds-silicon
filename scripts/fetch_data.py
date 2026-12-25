@@ -25,7 +25,7 @@ import json
 import sys
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -112,10 +112,20 @@ def inspect_csv(path: Path, series_id: str) -> dict[str, object]:
     }
 
 
-def download_one(series_id: str, dest: Path, force: bool) -> tuple[str, int]:
+def download_one(
+    series_id: str,
+    dest: Path,
+    force: bool,
+    cosd: str | None = None,
+    coed: str | None = None,
+) -> tuple[str, int]:
     if dest.exists() and not force:
         return series_id, dest.stat().st_size
     url = FRED_CSV_URL.format(series_id=series_id)
+    if cosd:
+        url += f"&cosd={cosd}"
+    if coed:
+        url += f"&coed={coed}"
     req = urllib.request.Request(url, headers={"User-Agent": "cds-silicon-data-fetcher/1.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         if resp.status != 200:
@@ -140,7 +150,7 @@ def write_manifest() -> int:
 
     manifest = {
         "schema_version": 1,
-        "fetched_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "fetched_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),  # noqa: UP017
         "source": (
             "Federal Reserve Economic Data (FRED): 9 Board of Governors H.15 Treasury CMT series "
             "(public domain, tracked in git) and 13 ICE Data Indices LLC BofA US Corporate & High Yield OAS series "
@@ -172,10 +182,35 @@ def do_fetch(force: bool, repin: bool) -> int:
             if p.name not in expected_names:
                 p.unlink()
 
+    # When reproducing committed pins (not --repin), request the exact pinned FRED date window
+    # via cosd/coed so SHA-256 verification remains reproducible after new daily FRED releases.
+    pinned_bounds: dict[str, tuple[str | None, str | None]] = {}
+    if not repin and MANIFEST_PATH.is_file():
+        try:
+            manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+            series_obj = manifest.get("series", {})
+            if isinstance(series_obj, dict):
+                for sid, entry in series_obj.items():
+                    if isinstance(entry, dict):
+                        cosd = entry.get("first_valid_date")
+                        coed = entry.get("last_valid_date")
+                        pinned_bounds[sid] = (
+                            cosd if isinstance(cosd, str) else None,
+                            coed if isinstance(coed, str) else None,
+                        )
+        except Exception:  # noqa: BLE001
+            pinned_bounds = {}
+
     errors: list[str] = []
     with ThreadPoolExecutor(max_workers=6) as pool:
         futs = {
-            pool.submit(download_one, sid, RAW_DIR / f"{sid}.csv", force): sid
+            pool.submit(
+                download_one,
+                sid,
+                RAW_DIR / f"{sid}.csv",
+                force,
+                *pinned_bounds.get(sid, (None, None)),
+            ): sid
             for sid in EXPECTED_SERIES
         }
         for fut in as_completed(futs):
