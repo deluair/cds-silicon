@@ -311,23 +311,32 @@ def measure_solver_diagnostics(panel: dict[str, object], arm64_out: dict[str, ob
 
 
 def bench_file(in_path: Path, n_runs: int = 9) -> dict[str, object]:
-    stats_by_exe: dict[str, object] = {}
-    outputs = {}
-    for exe in ("cds_c", "cds_c_simd", "cds_arm64"):
+    exes = ("cds_c", "cds_c_simd", "cds_arm64")
+    # Warm-up all three binaries
+    for exe in exes:
         out_path = WORK_DIR / f"bench_out_{exe}.bin"
-        # Warm-up run
         subprocess.run([str(DIST_DIR / exe), str(in_path), str(out_path)], check=True)
-        times_ms = []
-        ticks_list = []
-        freq = 0
-        for _ in range(n_runs):
+
+    # Interleaved alternating-order trials to eliminate thermal/DVFS drift
+    times_by_exe: dict[str, list[float]] = {e: [] for e in exes}
+    ticks_by_exe: dict[str, list[int]] = {e: [] for e in exes}
+    freq_by_exe: dict[str, int] = {e: 0 for e in exes}
+    outputs: dict[str, dict[str, object]] = {}
+    for run_idx in range(n_runs):
+        order = exes if run_idx % 2 == 0 else tuple(reversed(exes))
+        for exe in order:
+            out_path = WORK_DIR / f"bench_out_{exe}.bin"
             subprocess.run([str(DIST_DIR / exe), str(in_path), str(out_path)], check=True)
             o = unpack_cds_output(out_path.read_bytes())
-            times_ms.append(float(o["elapsed_ms"]))
-            ticks_list.append(int(o["elapsed_ticks"]))
-            freq = int(o["timer_freq"])
-        outputs[exe] = o
-        s_ms = sorted(times_ms)
+            times_by_exe[exe].append(float(o["elapsed_ms"]))
+            ticks_by_exe[exe].append(int(o["elapsed_ticks"]))
+            freq_by_exe[exe] = int(o["timer_freq"])
+            outputs[exe] = o
+
+    stats_by_exe: dict[str, object] = {}
+    for exe in exes:
+        o = outputs[exe]
+        s_ms = sorted(times_by_exe[exe])
         med = statistics.median(s_ms)
         q1 = s_ms[len(s_ms) // 4]
         q3 = s_ms[(3 * len(s_ms)) // 4]
@@ -339,8 +348,8 @@ def bench_file(in_path: Path, n_runs: int = 9) -> dict[str, object]:
             "min_ms": s_ms[0],
             "max_ms": s_ms[-1],
             "iqr_ms": q3 - q1,
-            "median_ticks": int(statistics.median(ticks_list)),
-            "timer_freq_hz": freq,
+            "median_ticks": int(statistics.median(ticks_by_exe[exe])),
+            "timer_freq_hz": freq_by_exe[exe],
             "curves_per_sec": n_curves / (med / 1000.0),
             "us_per_curve": (med * 1000.0) / n_curves,
             "max_par_resid": float(np.max(o["max_par_resid"])),

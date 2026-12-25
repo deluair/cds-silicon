@@ -4,10 +4,10 @@
 
 **Piecewise-Constant Credit Default Swap (CDS) Hazard-Curve Bootstrap, Exact Continuous-Time Protection & Accrual-on-Default Pricing, Upfront/Running Spread Conversion, Full Risk Ladder (CS01, Bucketed CS01, IR01, Recovery01, JTD), and Unilateral Portfolio CVA — Raw Apple Silicon ARM64 + NEON Machine Code.**
 
-`dist/cds_arm64` is a **16,752-byte standalone ad-hoc codesigned ARM64 Mach-O executable** emitted directly from Python (`emitter/build_cds_arm64.py`) with **zero `libc`/`libm` imports** (`otool -L` empty, `nm -u` empty `rc=0`) and **808 NEON vector instructions** (`2,422` total instructions). On Apple M5 Max, it evaluates **15,687 real daily/rating/recovery credit curves** built from par-bootstrapped Federal Reserve H.15 Treasury curves (9 CMT series) and ICE BofA US Corporate/High-Yield OAS term structures (fetched locally from FRED) in **21.35 ms** (**734,814 curves/s**, **1.36 µs/curve**, Entity-Grouped) and **26.38 ms** (**594,700 curves/s**, **1.68 µs/curve**, Chronological Interleaved):
-- **vs 100% Matched 4-Wide NEON-C (`cds_c_simd`, `-O3 -mcpu=native`, 50,696 B):** **1.03×** (Entity-Grouped: `21.35 ms` vs `22.07 ms`) and **1.03×** (Chronological Interleaved: `26.38 ms` vs `27.06 ms`) in a **3.0× smaller** zero-`libc` binary.
-- **vs Scalar C (`cds_c`, `-O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize`, `libm exp`, 34,088 B):** **2.60×** (Entity-Grouped: `21.35 ms` vs `55.56 ms`) and **2.11×** (Chronological Interleaved: `26.38 ms` vs `55.63 ms`).
-- **vs Pure-Python Reference (extrapolated from `200` stratified curves across all ratings & recoveries, `531.5 µs/curve`):** **~390.6×** (Entity-Grouped) and **~316.1×** (Chronological Interleaved).
+`dist/cds_arm64` is a **16,752-byte standalone ad-hoc codesigned ARM64 Mach-O executable** emitted directly from Python (`emitter/build_cds_arm64.py`) with **zero `libc`/`libm` imports** (`otool -L` empty, `nm -u` empty `rc=0`) and **798 NEON vector instructions** (`2,162` total instructions). On Apple M5 Max (interleaved `CNTVCT_EL0` medians), it evaluates **15,687 real daily/rating/recovery credit curves** built from par-bootstrapped Federal Reserve H.15 Treasury curves (9 CMT series) and ICE BofA US Corporate/High-Yield OAS term structures (fetched locally from FRED) in **20.80 ms** (**754,254 curves/s**, **1.33 µs/curve**, Entity-Grouped) and **26.06 ms** (**601,877 curves/s**, **1.66 µs/curve**, Chronological Interleaved):
+- **vs 100% Matched 4-Wide NEON-C (`cds_c_simd`, `-O3 -mcpu=native` strict IEEE-754, 50,744 B):** **1.02×** (`1.023×`, Entity-Grouped: `20.80 ms` vs `21.28 ms`) and **1.01×** (`1.010×`, Chronological Interleaved: `26.06 ms` vs `26.32 ms`) in a **3.0× smaller** zero-`libc` binary.
+- **vs Scalar C (`cds_c`, `-O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize`, `libm exp`, 34,088 B):** **2.70×** (Entity-Grouped: `20.80 ms` vs `56.22 ms`) and **2.15×** (Chronological Interleaved: `26.06 ms` vs `56.16 ms`).
+- **vs Pure-Python Reference (extrapolated from `200` stratified curves across all ratings & recoveries, `558.2 µs/curve`):** **~421.0×** (Entity-Grouped) and **~336.0×** (Chronological Interleaved).
 
 Every quoted par spread across all 15,687 real curves is reproduced to **≤ 1.07 × 10⁻¹⁵** residual, and every Treasury semi-annual par bond (`1Y, 2Y, 3Y, 5Y, 7Y, 10Y`) reprices to **`100.000000`** (`≤ 7.11 × 10⁻¹⁴` error).
 
@@ -15,20 +15,34 @@ Every quoted par spread across all 15,687 real curves is reproduced to **≤ 1.0
 
 ---
 
-## Key Verified Receipts (`Apple M5 Max`, `2026-12-24`)
+## Key Verified Receipts (`Apple M5 Max`, `2026-12-25`)
 
 | Metric | Value | Source Receipt |
 |---|---|---|
-| Standalone Binary (`dist/cds_arm64`) | **16,752 bytes** (`2,422` insns, `808` NEON ops, `0` dylibs, `0` undefs, `0` `x18`/`udf`/`sp`/`xzr` defects) | `results/benchmarks.json` |
+| Standalone Binary (`dist/cds_arm64`) | **16,752 bytes** (`2,162` insns, `798` NEON ops, `0` dylibs, `0` undefs, `0` `x18`/`udf`/`sp`/`xzr`/`eor.16b` defects) | `results/benchmarks.json` |
 | Expanded Direct Math Probe (`_exp_4d`, `N=4,096`, `[-745.13, +709.7827]`) | **≤ 1.0 ULP** vs 70-digit `mpmath` (`exp(-0.29987) = 1.0 ULP`; `exp(710)` overflows naturally to `+Inf` → exit `12`) | `results/benchmarks.json` |
 | Expanded Direct Math Probe (`_ln_2d`, `N=4,096`, `[5e-324, 1.79769e+308]`) | **≤ 2.0 ULP** vs 70-digit `mpmath` (`ln(0.77988) = 1.0 ULP`, `ln(5e-324) = -744.4400719213812` exact) | `results/benchmarks.json` |
-| Internal Analytic Validation Fixtures (4 locally constructed curves) | **≤ 2.01 × 10⁻¹⁶** par-spread residual vs true 70-digit `mpmath` (no binary64 pre-rounding) | `results/benchmarks.json` |
+| Internal Analytic Validation Fixtures (4 locally constructed curves) | **≤ 1.98 × 10⁻¹⁶** par-spread residual vs true 70-digit `mpmath` (no binary64 pre-rounding) | `results/benchmarks.json` |
 | Treasury Par-to-Zero Discount Bootstrap (9 H.15 CMT series) | **10Y par bond = `100.000000`** (max error **`7.11 × 10⁻¹⁴`** across all `1Y..10Y` tenors & all 747 days) | `results/benchmarks.json` |
 | Empirical Panel Size (Real FRED Inputs, Zero Mock Data) | **15,687 curves** (`747` trading days `2023-12-26..2026-12-22` × `7` ratings × `3` recoveries) | `results/empirical_summary.json` |
 | Max Par-Spread Residual (All 15,687 Real Curves) | **1.07 × 10⁻¹⁵** (90× tighter than `1e-13` gate) | `results/benchmarks.json` |
-| Full Panel (`N = 15,687`, Entity-Grouped) | **21.35 ms** (`cds_arm64`) vs **22.07 ms** (matched 4-wide `cds_c_simd`) vs **55.56 ms** (scalar `cds_c`) | `results/benchmarks.json` |
-| Speedup (`N = 15,687`, Entity-Grouped) | **1.03× vs Matched 4-wide NEON-C** · **2.60× vs Scalar C** · **~390.6× vs Python Ref** *(200-curve extrapolation)* | `results/benchmarks.json` |
-| Speedup (`N = 15,687`, Chronological Interleaved) | **1.03× vs Matched 4-wide NEON-C** (`26.38 ms` vs `27.06 ms`) · **2.11× vs Scalar C** (`55.63 ms`) · **~316.1× vs Python** | `results/benchmarks.json` |
+| Full Panel (`N = 15,687`, Entity-Grouped, Interleaved Median) | **20.80 ms** (`cds_arm64`) vs **21.28 ms** (matched 4-wide `cds_c_simd`) vs **56.22 ms** (scalar `cds_c`) | `results/benchmarks.json` |
+| Speedup (`N = 15,687`, Entity-Grouped) | **1.02× (`1.023×`) vs Matched 4-wide NEON-C** · **2.70× vs Scalar C** · **~421.0× vs Python Ref** *(200-curve extrapolation)* | `results/benchmarks.json` |
+| Speedup (`N = 15,687`, Chronological Interleaved) | **1.01× (`1.010×`) vs Matched 4-wide NEON-C** (`26.06 ms` vs `26.32 ms`) · **2.15× vs Scalar C** (`56.16 ms`) · **~336.0× vs Python** | `results/benchmarks.json` |
+
+---
+
+## Complete 66/66 Apple M5 Max Census Receipt (Dec 25, 2026)
+
+| Field | Value |
+|---|---|
+| `arm64_ms` | **`20.798 ms`** (`N = 15,687` entity-grouped, interleaved `CNTVCT_EL0` median of 9 on Apple M5 Max; `26.064 ms` chronological interleaved) |
+| `fair_c_ms` | **`21.276 ms`** (`cds_c_simd`, `clang -O3 -mcpu=native` strict IEEE-754, matched 4-wide `<arm_neon.h>`; `26.324 ms` chronological interleaved) |
+| `live_ratio` | **`1.023×`** (`fair_c_ms / arm64_ms`, grouped; `1.010×` chronological interleaved) |
+| `prior_ratio` | **`1.034×`** (`22.066 ms / 21.348 ms` on Apple M5 Max, Dec 24, 2026, before symmetric cold-path outlining & straight-line loop audit) |
+| `handicap_fixed` | **Symmetric (both sides):** (a) ARM64 (`emitter/build_cds_arm64.py`): moved cold paths out-of-line to convert `ep4_loop`/`f0_loop`/`val_loop`/`cva_j_loop` into 1-branch straight-line loops with fused `subs+b.ne`, matched pure-FMA Estrin to C `vfmaq_f64`, hoisted per-pillar slice pointers, and placed bootstrap frame vectors at low offsets (`2,422 → 2,162` insns; `0` `eor.16b` stalls); (b) NEON-C (`c/cds_simd.c`): added `restrict` qualifiers, `__builtin_expect` hot-branch hints, and out-of-line `noinline` `phi_psi_chi_slow_4d` (strict IEEE-754); (c) switched `scripts/run_benchmarks.py` to interleaved alternating-order trials |
+| `c_ffast_math_check` | **`PASS`** — ZERO `-ffast-math` or unsafe-math flags anywhere in repo (`clang -O3 -mcpu=native -Wall -Wextra -Werror`, strict IEEE-754 FP64; exact parity vs scalar `cds_c`: max hazard diff `9.83e-15`, max upfront diff `2.78e-16`, identical to `cds_arm64`) |
+| `verdict` | **`TIE (1.023×)`** — Matched strict IEEE-754 NEON-C reaches **97.8%** of raw ARM64+NEON throughput on Apple M5 Max (`99.0%` interleaved); raw ARM64's distinct advantage is the standalone `16,752 B` zero-`libc`/`libm` footprint |
 
 ---
 
@@ -86,21 +100,21 @@ All **22 actively used** FRED series are pinned by SHA-256, byte count, row coun
 
 ---
 
-## Matched Hardware Benchmarks (`Apple M5 Max`, `CNTVCT_EL0` Median of 9 Runs)
+## Matched Hardware Benchmarks (`Apple M5 Max`, Interleaved `CNTVCT_EL0` Median of 9 Runs)
 
-All three binaries consume the exact same SoA `CDSI0001` binary file and execute identical pre-touch, timer boundaries (`ISB + CNTVCT_EL0`), Newton-Raphson tolerances, and full risk/CVA ladders. `cds_c_simd` implements the **exact same 4-wide algorithm** as `cds_arm64` (degree 7/6/4 Estrin Taylor, all-big `|u| >= 0.05` skip-Taylor branch, `acc == 0` fast branch, dedicated `lam=0` / `lam=MAX` kernels, value-only CVA `phi1` loop, and inline Cody-Waite `exp_4d`/`ln_2d`), compiled with `clang -O3 -mcpu=native`. `cds_c` is the scalar control compiled with `clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize -lm` using `libm exp`.
+All three binaries consume the exact same SoA `CDSI0001` binary file and execute identical pre-touch, timer boundaries (`ISB + CNTVCT_EL0`), Newton-Raphson tolerances, and full risk/CVA ladders. `cds_c_simd` implements the **exact same 4-wide algorithm** as `cds_arm64` (degree 7/6/4 pure-FMA Estrin Taylor, all-big `|u| >= 0.05` skip-Taylor branch, `acc == 0` fast branch, dedicated `lam=0` / `lam=MAX` kernels, value-only CVA `phi1` loop, out-of-line cold slow path, `restrict` pointers, and inline Cody-Waite `exp_4d`/`ln_2d`), compiled with strict IEEE-754 `clang -O3 -mcpu=native` (zero `-ffast-math`). `cds_c` is the scalar control compiled with `clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize -lm` using `libm exp`.
 
 | Curves (`N`) | Layout | `cds_c` (Scalar `-O3 -fno-vec`, `libm`) | `cds_c_simd` (Matched 4-Wide NEON `-O3`) | `cds_arm64` (Raw 4-Wide ARM64+NEON) | Throughput (`cds_arm64`) | vs Scalar C | vs Matched NEON-C | Max Residual |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|
-| `1,000` | Entity-grouped | 3.61 ms | 1.39 ms | **1.35 ms** | 741,404 /s | **2.68×** | **1.03×** | 5.20e-18 |
-| `4,000` | Entity-grouped | 14.04 ms | 5.38 ms | **5.19 ms** | 771,010 /s | **2.71×** | **1.04×** | 7.22e-16 |
-| `10,000` | Entity-grouped | 35.09 ms | 13.67 ms | **13.17 ms** | 759,414 /s | **2.67×** | **1.04×** | 1.05e-15 |
-| `15,687` | Entity-grouped | 55.56 ms | 22.07 ms | **21.35 ms** | 734,814 /s | **2.60×** | **1.03×** | 1.07e-15 |
-| `15,687` | Chronological interleaved | 55.63 ms | 27.06 ms | **26.38 ms** | 594,700 /s | **2.11×** | **1.03×** | 1.07e-15 |
+| `1,000` | Entity-grouped | 3.50 ms | 1.26 ms | **1.25 ms** | 800,320 /s | **2.80×** | **1.01×** | 5.20e-18 |
+| `4,000` | Entity-grouped | 14.13 ms | 5.19 ms | **5.22 ms** | 766,620 /s | **2.71×** | **1.00×** | 7.22e-16 |
+| `10,000` | Entity-grouped | 35.59 ms | 13.04 ms | **12.76 ms** | 783,906 /s | **2.79×** | **1.02×** | 1.05e-15 |
+| `15,687` | Entity-grouped | 56.22 ms | 21.28 ms | **20.80 ms** | 754,254 /s | **2.70×** | **1.02×** | 1.07e-15 |
+| `15,687` | Chronological interleaved | 56.16 ms | 26.32 ms | **26.06 ms** | 601,877 /s | **2.15×** | **1.01×** | 1.07e-15 |
 
 ### Codegen Comparison on Identical 4-Wide Algorithms (`cds_arm64` vs `cds_c_simd`)
-- **Apples-to-Apples Whole-Binary Footprint & Register Pressure:** On the exact same 4-wide algorithm, `clang -O3 -mcpu=native` emits **4,209 instructions (`50,696 B`)** with **430 `[sp]` `Q`-register stack load/store ops**, whereas `dist/cds_arm64` emits **2,422 instructions (`16,752 B`)** with **8 `[sp]` `Q`-register ops** (only on the cold mixed-lane blend path; note `cds_arm64` also stores per-batch pillar arrays on its stack frame via computed base pointers in `_bootstrap_4d`, while keeping the `_eval_pillar_4d` Taylor and all-big `_exp_4d` hot loops completely spill-free in `v0..v31`).
-- **Measured Codegen Margin:** Once algorithmic advantages are equalized (moving `cds_c_simd` from 2-wide degree-8 to matched 4-wide degree 7/6/4 cut NEON-C latency from `31.02 ms` down to `22.07 ms`), raw hand-scheduled ARM64+NEON still retains a clean, reproducible **1.03×–1.04×** latency edge on Apple M5 Max with **3.0× smaller code size** and **zero dynamic library imports**.
+- **Apples-to-Apples Whole-Binary Footprint & Register Pressure:** On the exact same 4-wide algorithm, strict IEEE-754 `clang -O3 -mcpu=native` emits **4,563 instructions (`50,744 B`)** with **442 `[sp]` `Q`-register stack load/store ops**, whereas `dist/cds_arm64` emits **2,162 instructions (`16,752 B`)** with **68 `[sp]` `Q`-register ops** (only per-batch stack frame slots in `_start` and the cold mixed-lane blend path, while keeping the `_eval_pillar_4d` Taylor and all-big `_exp_4d` hot loops completely spill-free in `v0..v31`).
+- **Measured Codegen Margin:** Once both sides are audited symmetrically (straight-line 1-branch loops + pure-FMA Estrin + hoisted pillar slice args on ARM64; `restrict` + `__builtin_expect` + out-of-line cold slow path on NEON-C), raw ARM64+NEON and matched LLVM NEON-C land in a **`1.02×` (`1.023×`) statistical tie** on Apple M5 Max (`1.010×` interleaved), with raw ARM64 retaining a **3.0× smaller binary** and **zero dynamic library imports**.
 
 ---
 
@@ -138,12 +152,12 @@ python3 scripts/fetch_data.py --verify
 
 ## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
 
-> **Empirical Verdict (cds-silicon):** **No for general production (`1.03×`, statistical tie vs matched NEON-C / LLVM) — Rust / C with explicit NEON intrinsics is the pragmatic choice.** Marginal +3%–4% win over matched 4-wide NEON-C (735k vs 711k curves/s) in a 16.4 KiB binary; matched Rust/C + NEON achieves ~97% of the throughput with full portability. Virtually all of the speedup over scalar C (`2.60×`) and high-level runtimes comes from algorithmic design and 128-bit NEON vectorization — both equally achievable in Rust (`std::arch::aarch64`) or C (`<arm_neon.h>`) with cross-platform portability and compile-time safety. Raw ARM64+NEON's distinct value here is the `16,752 B` zero-libc Mach-O footprint and direct instruction-level auditability.
+> **Empirical Verdict (cds-silicon):** **No for general production (`1.02×`, statistical tie vs matched strict IEEE-754 NEON-C / LLVM) — Rust / C with explicit NEON intrinsics is the pragmatic choice.** Virtual dead heat (`20.80 ms` vs `21.28 ms`, `1.023×`; `754k` vs `737k` curves/s; `1.010×` interleaved) in a 16.4 KiB binary; matched Rust/C + NEON achieves **97.8%** of the throughput with full portability. Virtually all of the speedup over scalar C (`2.70×`) and high-level runtimes comes from algorithmic design and 128-bit NEON vectorization — both equally achievable in Rust (`std::arch::aarch64`) or C (`<arm_neon.h>`) with cross-platform portability and compile-time safety. Raw ARM64+NEON's distinct value here is the `16,752 B` zero-libc Mach-O footprint and direct instruction-level auditability.
 
 | Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Workload** (`15,687 ISDA CDS Curves Hazard Bootstrap + CS01`) | **`21.35 ms`** (`1.00×`) | `22.07 ms` (**`1.03×`**) | `55.56 ms` (`2.60×`) | — (Scalar-C 2.60×) |
-| **Binary Footprint & Imports** | **`16,752 B`**, `1,069` NEON/Q ops, **`0` libc/libm imports** | `50,696 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Primary Workload** (`15,687 ISDA CDS Curves Hazard Bootstrap + CS01`) | **`20.80 ms`** (`1.00×`) | `21.28 ms` (**`1.02×`**) | `56.22 ms` (`2.70×`) | — (Scalar-C 2.70×) |
+| **Binary Footprint & Imports** | **`16,752 B`**, `798` NEON ops, **`0` libc/libm imports** | `50,744 B` (`clang`/LLVM; same backend as `rustc`) | `34,088 B` (`libm`) | Runtime + packages (`100+ MiB`) |
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
 
 *Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.

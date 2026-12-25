@@ -158,29 +158,11 @@ static inline float64x2_t estrin7_chi(float64x2_t u, float64x2_t u2, float64x2_t
     return vfmaq_f64(vfmaq_f64(low, u2, mid), u4, top);
 }
 
-static inline void phi_psi_chi_4d(
-    f64x4_t u,
-    f64x4_t *e_out, f64x4_t *phi1_out, f64x4_t *psi_out, f64x4_t *chi_out
+static __attribute__((noinline)) void phi_psi_chi_slow_4d(
+    f64x4_t u, float64x2_t au_a, float64x2_t au_b,
+    f64x4_t *restrict e_out, f64x4_t *restrict phi1_out, f64x4_t *restrict psi_out, f64x4_t *restrict chi_out
 ) {
     const float64x2_t one = vdupq_n_f64(1.0);
-    float64x2_t au_a = vabsq_f64(u.a);
-    float64x2_t au_b = vabsq_f64(u.b);
-    double max_au = vmaxvq_f64(vmaxq_f64(au_a, au_b));
-
-    if (max_au < TAYLOR_THRESH) {
-        float64x2_t u2_a = vmulq_f64(u.a, u.a), u2_b = vmulq_f64(u.b, u.b);
-        float64x2_t u4_a = vmulq_f64(u2_a, u2_a), u4_b = vmulq_f64(u2_b, u2_b);
-        phi1_out->a = estrin7_phi1(u.a, u2_a, u4_a);
-        phi1_out->b = estrin7_phi1(u.b, u2_b, u4_b);
-        psi_out->a  = estrin6_psi(u.a, u2_a, u4_a);
-        psi_out->b  = estrin6_psi(u.b, u2_b, u4_b);
-        chi_out->a  = estrin4_chi(u.a, u2_a);
-        chi_out->b  = estrin4_chi(u.b, u2_b);
-        e_out->a    = vfmsq_f64(one, u.a, phi1_out->a);
-        e_out->b    = vfmsq_f64(one, u.b, phi1_out->b);
-        return;
-    }
-
     double min_au = vminvq_f64(vminq_f64(au_a, au_b));
     if (min_au >= TAYLOR_THRESH) {
         /* All 4 lanes >= 0.05: skip Taylor completely */
@@ -229,10 +211,36 @@ static inline void phi_psi_chi_4d(
     chi_out->a  = vbslq_f64(sm_a, cht_a, chc_a);   chi_out->b  = vbslq_f64(sm_b, cht_b, chc_b);
 }
 
+static inline void phi_psi_chi_4d(
+    f64x4_t u,
+    f64x4_t *restrict e_out, f64x4_t *restrict phi1_out, f64x4_t *restrict psi_out, f64x4_t *restrict chi_out
+) {
+    const float64x2_t one = vdupq_n_f64(1.0);
+    float64x2_t au_a = vabsq_f64(u.a);
+    float64x2_t au_b = vabsq_f64(u.b);
+    double max_au = vmaxvq_f64(vmaxq_f64(au_a, au_b));
+
+    if (__builtin_expect(max_au < TAYLOR_THRESH, 1)) {
+        float64x2_t u2_a = vmulq_f64(u.a, u.a), u2_b = vmulq_f64(u.b, u.b);
+        float64x2_t u4_a = vmulq_f64(u2_a, u2_a), u4_b = vmulq_f64(u2_b, u2_b);
+        phi1_out->a = estrin7_phi1(u.a, u2_a, u4_a);
+        phi1_out->b = estrin7_phi1(u.b, u2_b, u4_b);
+        psi_out->a  = estrin6_psi(u.a, u2_a, u4_a);
+        psi_out->b  = estrin6_psi(u.b, u2_b, u4_b);
+        chi_out->a  = estrin4_chi(u.a, u2_a);
+        chi_out->b  = estrin4_chi(u.b, u2_b);
+        e_out->a    = vfmsq_f64(one, u.a, phi1_out->a);
+        e_out->b    = vfmsq_f64(one, u.b, phi1_out->b);
+        return;
+    }
+
+    phi_psi_chi_slow_4d(u, au_a, au_b, e_out, phi1_out, psi_out, chi_out);
+}
+
 /* Dedicated lam == 0 discount-only RPV01 kernel (matches _eval_pillar_f0_4d) */
 static inline f64x4_t eval_pillar_f0_4d(
-    const double *dt_arr, const double *pdt_arr,
-    const f64x4_t *r_vec, uint64_t j0, uint64_t j1, f64x4_t p_start
+    const double *restrict dt_arr, const double *restrict pdt_arr,
+    const f64x4_t *restrict r_vec, uint64_t j0, uint64_t j1, f64x4_t p_start
 ) {
     const float64x2_t one = vdupq_n_f64(1.0);
     f64x4_t p = p_start;
@@ -244,7 +252,7 @@ static inline f64x4_t eval_pillar_f0_4d(
         f64x4_t u = { vmulq_f64(r_vec[j].a, dt), vmulq_f64(r_vec[j].b, dt) };
         double max_au = vmaxvq_f64(vmaxq_f64(vabsq_f64(u.a), vabsq_f64(u.b)));
         f64x4_t e;
-        if (max_au < TAYLOR_THRESH) {
+        if (__builtin_expect(max_au < TAYLOR_THRESH, 1)) {
             float64x2_t u2_a = vmulq_f64(u.a, u.a), u2_b = vmulq_f64(u.b, u.b);
             float64x2_t u4_a = vmulq_f64(u2_a, u2_a), u4_b = vmulq_f64(u2_b, u2_b);
             e.a = vfmsq_f64(one, u.a, estrin7_phi1(u.a, u2_a, u4_a));
@@ -263,9 +271,9 @@ static inline f64x4_t eval_pillar_f0_4d(
 
 /* Dedicated value-only prot & rpv kernel for lam == MAX_HAZARD (matches _eval_pillar_val_4d) */
 static inline void eval_pillar_val_4d(
-    const double *dt_arr, const double *acc_arr, const double *pdt_arr,
-    const f64x4_t *r_vec, uint64_t j0, uint64_t j1,
-    f64x4_t p_start, f64x4_t lam, f64x4_t *prot_o, f64x4_t *rpv_o
+    const double *restrict dt_arr, const double *restrict acc_arr, const double *restrict pdt_arr,
+    const f64x4_t *restrict r_vec, uint64_t j0, uint64_t j1,
+    f64x4_t p_start, f64x4_t lam, f64x4_t *restrict prot_o, f64x4_t *restrict rpv_o
 ) {
     const float64x2_t one = vdupq_n_f64(1.0);
     f64x4_t p = p_start;
@@ -282,7 +290,7 @@ static inline void eval_pillar_val_4d(
         };
         double min_au = vminvq_f64(vminq_f64(vabsq_f64(u.a), vabsq_f64(u.b)));
         f64x4_t e, phi1, psi;
-        if (min_au >= TAYLOR_THRESH) {
+        if (__builtin_expect(min_au >= TAYLOR_THRESH, 1)) {
             f64x4_t nu = { vnegq_f64(u.a), vnegq_f64(u.b) };
             e = neon_exp_4d(nu);
             float64x2_t inv_a = vdivq_f64(one, u.a), inv_b = vdivq_f64(one, u.b);
@@ -317,10 +325,11 @@ static inline void eval_pillar_val_4d(
 }
 
 static inline void eval_pillar_4d(
-    const double *dt_arr, const double *acc_arr, const double *pdt_arr,
-    const f64x4_t *r_vec, uint64_t j0, uint64_t j1,
+    const double *restrict dt_arr, const double *restrict acc_arr, const double *restrict pdt_arr,
+    const f64x4_t *restrict r_vec, uint64_t j0, uint64_t j1,
     f64x4_t p_start, f64x4_t lam,
-    f64x4_t *prot_o, f64x4_t *dprot_o, f64x4_t *rpv_o, f64x4_t *drpv_o, f64x4_t *pend_o
+    f64x4_t *restrict prot_o, f64x4_t *restrict dprot_o, f64x4_t *restrict rpv_o,
+    f64x4_t *restrict drpv_o, f64x4_t *restrict pend_o
 ) {
     f64x4_t p = p_start;
     float64x2_t tau = vdupq_n_f64(0.0);
@@ -364,7 +373,7 @@ static inline void eval_pillar_4d(
 
         /* Fast branch on scalar acc[j] == 0.0 (40/41 = 97.6% of IMM intervals, matching ARM64) */
         double acc_s = acc_arr[j];
-        if (acc_s == 0.0) {
+        if (__builtin_expect(acc_s == 0.0, 1)) {
             rpv.a = vaddq_f64(rpv.a, tpsi_a);
             rpv.b = vaddq_f64(rpv.b, tpsi_b);
             drpv.a = vfmsq_f64(vfmaq_f64(drpv.a, vmulq_f64(w1_a, dt), psi.a), vmulq_f64(w2_a, dt), chi.a);
@@ -389,11 +398,12 @@ static inline void eval_pillar_4d(
 }
 
 static int bootstrap_4d(
-    const double *dt_arr, const double *acc_arr, const double *pdt_arr,
-    const uint64_t *pend_arr, const f64x4_t *r_vec, const f64x4_t *s_vec,
+    const double *restrict dt_arr, const double *restrict acc_arr, const double *restrict pdt_arr,
+    const uint64_t *restrict pend_arr, const f64x4_t *restrict r_vec, const f64x4_t *restrict s_vec,
     f64x4_t lgd, uint64_t start_p, uint64_t end_p,
     f64x4_t p_prev, f64x4_t prot_prev, f64x4_t rpv_prev, f64x4_t surv_prev,
-    f64x4_t *lam_out, f64x4_t *surv_out, f64x4_t *prot_cum, f64x4_t *rpv_cum, f64x4_t *p_cum
+    f64x4_t *restrict lam_out, f64x4_t *restrict surv_out, f64x4_t *restrict prot_cum,
+    f64x4_t *restrict rpv_cum, f64x4_t *restrict p_cum
 ) {
     const float64x2_t zero = vdupq_n_f64(0.0);
     const float64x2_t half = vdupq_n_f64(0.5);
@@ -652,7 +662,7 @@ int main(int argc, char **argv) {
                     float64x2_t au_a = vabsq_f64(u.a), au_b = vabsq_f64(u.b);
                     double max_au = vmaxvq_f64(vmaxq_f64(au_a, au_b));
                     f64x4_t e, phi1;
-                    if (max_au < TAYLOR_THRESH) {
+                    if (__builtin_expect(max_au < TAYLOR_THRESH, 1)) {
                         float64x2_t u2_a = vmulq_f64(u.a, u.a), u2_b = vmulq_f64(u.b, u.b);
                         float64x2_t u4_a = vmulq_f64(u2_a, u2_a), u4_b = vmulq_f64(u2_b, u2_b);
                         phi1.a = estrin7_phi1(u.a, u2_a, u4_a);

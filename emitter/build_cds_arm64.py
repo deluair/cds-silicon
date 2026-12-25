@@ -300,6 +300,18 @@ class Arm64Asm:
         self.emit(0x9A800000 | (rm << 16) | (_COND[cond] << 12) | (rn << 5) | rd)
 
     # --- Loads & Stores (GPR) ---
+    def ldr_x_post(self, rt: int, rn: int, imm9: int) -> None:
+        _chk_gpr(rt)
+        _chk_gpr(rn, allow_sp_or_zr=True)
+        assert -256 <= imm9 <= 255
+        self.emit(0xF8400400 | ((imm9 & 0x1FF) << 12) | (rn << 5) | rt)
+
+    def subs_imm(self, rd: int, rn: int, imm12: int) -> None:
+        _chk_gpr(rd, allow_sp_or_zr=True)
+        _chk_gpr(rn, allow_sp_or_zr=True)
+        assert 0 <= imm12 <= 0xFFF
+        self.emit(0xF1000000 | (imm12 << 10) | (rn << 5) | rd)
+
     def ldr_x(self, rt: int, rn: int, imm_bytes: int = 0) -> None:
         _chk_gpr(rt)
         _chk_gpr(rn, allow_sp_or_zr=True)
@@ -846,37 +858,38 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     # Output base pointer
     S_OUT_DATA = 496
 
-    # Local 32-byte-per-entry arrays
-    B_R_CUR = 512
-    B_R_BUMP = 2560
-    B_S_CUR = 4608
-    B_S_BUMP = 4864
-    B_LAM = 5120
-    B_SURV = 5376
-    B_PROT_C = 5632
-    B_RPV_C = 5888
-    B_P_C = 6144
-    B_PB = 6400
-    B_RB = 6656
-    B_PCB = 6912
+    # Hot per-batch & bootstrap 32B vectors placed at 512..1008 (single-insn LDP/STP Q!)
+    B_BOOT_PPREV = 512
+    B_BOOT_PROTPREV = 544
+    B_BOOT_RPVPREV = 576
+    B_BOOT_SURVPREV = 608
+    B_BOOT_LO = 640
+    B_BOOT_HI = 672
+    B_BOOT_SK = 704
+    B_BOOT_LGD = 736
+    B_BOOT_PK = 768
+    B_BOOT_RK = 800
+    B_BOOT_PEND = 832
+    B_REC = 864
+    B_LGD = 896
+    B_CPN = 928
+    B_NOTL = 960
+    B_UPF_T = 992
+    B_LGD_B = 1024
 
-    B_REC = 7168
-    B_LGD = 7200
-    B_CPN = 7232
-    B_NOTL = 7264
-    B_UPF_T = 7296
-    B_LGD_B = 7328
-    B_BOOT_PPREV = 7360
-    B_BOOT_PROTPREV = 7392
-    B_BOOT_RPVPREV = 7424
-    B_BOOT_SURVPREV = 7456
-    B_BOOT_LO = 7488
-    B_BOOT_HI = 7520
-    B_BOOT_SK = 7552
-    B_BOOT_LGD = 7584
-    B_BOOT_PK = 7616
-    B_BOOT_RK = 7648
-    B_BOOT_PEND = 7680
+    # Local 32-byte-per-entry arrays
+    B_R_CUR = 1056
+    B_R_BUMP = 3104
+    B_S_CUR = 5152
+    B_S_BUMP = 5408
+    B_LAM = 5664
+    B_SURV = 5920
+    B_PROT_C = 6176
+    B_RPV_C = 6432
+    B_P_C = 6688
+    B_PB = 6944
+    B_RB = 7200
+    B_PCB = 7456
 
     # Helpers to address stack offsets > 4095 via scratch x9
     def sp_addr(rd: int, off: int) -> None:
@@ -1495,28 +1508,42 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.add_sp_big(14, SP, B_R_CUR); a.add_reg(14, 14, 12, lsl=5)
     a.sub_reg(11, 13, 12)  # cnt = j1 - j0
     a.label("cva_j_loop")
-    a.ld1r_2d(14, 26)      # dt
-    a.ldp_q(16, 17, 14, 0) # r_A, r_B
+    a.ld1r_2d_post(14, 26)         # dt, x26 += 8
+    a.ldp_q_post(16, 17, 14, 32)   # r_A, r_B, x14 += 32
     a.fadd_2d(16, 16, 0); a.fadd_2d(17, 17, 1)
     a.fmul_2d(16, 16, 14); a.fmul_2d(17, 17, 14)  # u_A, u_B
 
-    # Fast check max(|u|) < 0.05
+    # Fast check max(|u|) < 0.05 (straight-line fallthrough on 92.8% of intervals)
     a.fabs_2d(18, 16); a.fabs_2d(19, 17)
     a.fmax_2d(20, 18, 19); a.fmaxp_d(20, 20)
     a.ldr_d(21, 28, a.coff("taylor_thresh"))
     a.fcmp_d(20, 21)
     a.b_cond("ge", "cva_slow")
 
-    # Fast degree-7 Estrin for phi1 only -> v22, v23; e = 1 - u*phi1 -> v18, v19
+    # Fast pure-FMA degree-7 Estrin for phi1 only -> v22, v23; e = 1 - u*phi1 -> v18, v19
     a.fmul_2d(18, 16, 16); a.fmul_2d(19, 17, 17)  # u2
     a.fmul_2d(20, 18, 18); a.fmul_2d(21, 19, 19)  # u4
-    _emit_estrin7_4d(a, phi_base, 22, 23)
+    _emit_estrin7_fma_4d(a, phi_base, 22, 23, 24, 25)
     a.mov_v(18, 13); a.mov_v(19, 13)
     a.fmls_2d(18, 16, 22); a.fmls_2d(19, 17, 23)
-    a.b("cva_accum")
 
+    a.label("cva_accum")
+    a.ld1r_2d_post(20, 27)  # ee[j], x27 += 8
+    a.fmul_2d(24, 14, 2); a.fmul_2d(25, 14, 3)    # dt * p
+    a.fmul_2d(24, 24, 0); a.fmul_2d(25, 25, 1)    # lam * dt * p
+    a.fmul_2d(24, 24, 22); a.fmul_2d(25, 25, 23)  # prot_j
+    a.fmla_2d(4, 20, 24); a.fmla_2d(5, 20, 25)    # cva_acc += ee * prot_j
+    a.fmul_2d(2, 2, 18); a.fmul_2d(3, 3, 19)      # p *= e
+
+    a.subs_imm(11, 11, 1)
+    a.b_cond("ne", "cva_j_loop")
+
+    a.mov_reg(12, 13)
+    a.add_imm(15, 15, 1)
+    a.b("cva_pillar_loop")
+
+    # Out-of-line cold paths for CVA loop
     a.label("cva_slow")
-    # Check if ALL 4 lanes >= 0.05 -> skip Taylor completely!
     a.fmin_2d(20, 18, 19); a.fminp_d(20, 20)
     a.fcmp_d(20, 21)
     a.b_cond("lt", "cva_mixed")
@@ -1529,13 +1556,12 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.label("cva_mixed")
     a.fmul_2d(18, 16, 16); a.fmul_2d(19, 17, 17)
     a.fmul_2d(20, 18, 18); a.fmul_2d(21, 19, 19)
-    _emit_estrin7_4d(a, phi_base, 6, 7)       # phi1_t -> v6, v7 (unused in cva loop!)
+    _emit_estrin7_fma_4d(a, phi_base, 6, 7, 24, 25)  # phi1_t -> v6, v7
     a.mov_v(8, 13); a.mov_v(9, 13)
-    a.fmls_2d(8, 16, 6); a.fmls_2d(9, 17, 7)  # e_t -> v8, v9
+    a.fmls_2d(8, 16, 6); a.fmls_2d(9, 17, 7)         # e_t -> v8, v9
 
     a.fneg_2d(18, 16); a.fneg_2d(19, 17); a.bl("_exp_4d")
 
-    # small mask: |u| < 0.05 -> v20, v21
     a.ldr_q(24, 28, a.coff("taylor_thresh"))
     a.fabs_2d(20, 16); a.fabs_2d(21, 17)
     a.fcmgt_2d(20, 24, 20); a.fcmgt_2d(21, 24, 21)
@@ -1545,22 +1571,7 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.fsub_2d(23, 13, 19); a.fdiv_2d(23, 23, 25)
     a.bit_v(22, 6, 20); a.bit_v(23, 7, 21)
     a.bit_v(18, 8, 20); a.bit_v(19, 9, 21)
-
-    a.label("cva_accum")
-    a.ld1r_2d(20, 27)  # ee[j]
-    a.fmul_2d(24, 14, 2); a.fmul_2d(25, 14, 3)    # dt * p
-    a.fmul_2d(24, 24, 0); a.fmul_2d(25, 25, 1)    # lam * dt * p
-    a.fmul_2d(24, 24, 22); a.fmul_2d(25, 25, 23)  # prot_j
-    a.fmla_2d(4, 20, 24); a.fmla_2d(5, 20, 25)    # cva_acc += ee * prot_j
-    a.fmul_2d(2, 2, 18); a.fmul_2d(3, 3, 19)      # p *= e
-
-    a.add_imm(26, 26, 8); a.add_imm(27, 27, 8); a.add_imm(14, 14, 32)
-    a.sub_imm(11, 11, 1)
-    a.cbnz(11, "cva_j_loop")
-
-    a.mov_reg(12, 13)
-    a.add_imm(15, 15, 1)
-    a.b("cva_pillar_loop")
+    a.b("cva_accum")
 
     a.label("cva_done")
     # cva = notl * lgd * cva_acc -> store at (3*M + 7)*N + i
@@ -2190,50 +2201,95 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.fadd_2d(16, 16, 0); a.fadd_2d(17, 17, 1)
     a.fmul_2d(16, 16, 14); a.fmul_2d(17, 17, 14)  # u_A, u_B
 
-    # Fast check: max(|u_A|, |u_B|) < 0.05
+    # Fast check: max(|u_A|, |u_B|) < 0.05 (straight-line fallthrough on 92.8% of intervals)
     a.fabs_2d(18, 16); a.fabs_2d(19, 17)
     a.fmax_2d(20, 18, 19); a.fmaxp_d(20, 20)
     a.ldr_d(21, 28, a.coff("taylor_thresh"))
     a.fcmp_d(20, 21)
     a.b_cond("ge", "ep4_slow")
 
-    # --- FAST PATH: Interleaved Dual-Bank Estrin (ZERO spills!) ---
-    # phi1 (deg 7, <0.5 ULP), psi (deg 6, <0.1 ULP on AoD), chi (deg 4, <1e-8 on Newton df only!)
+    # --- FAST PATH: Interleaved Dual-Bank Pure-FMA Estrin (ZERO spills, ZERO taken branches!) ---
     a.fmul_2d(18, 16, 16); a.fmul_2d(19, 17, 17)  # u2_A, u2_B
     a.fmul_2d(20, 18, 18); a.fmul_2d(21, 19, 19)  # u4_A, u4_B
-    _emit_estrin7_4d(a, phi_base, 22, 23)         # phi1_A, phi1_B
-    _emit_estrin6_4d(a, psi_base, 24, 25)         # psi_A, psi_B
-    _emit_estrin4_4d(a, chi_base, 26, 27)         # chi_A, chi_B
-    # e_A = 1 - u_A * phi1_A, e_B = 1 - u_B * phi1_B
+    _emit_estrin7_fma_4d(a, phi_base, 22, 23, 24, 25)   # phi1_A, phi1_B
+    _emit_estrin6_fma_4d(a, psi_base, 24, 25, 26, 27)   # psi_A, psi_B
+    _emit_estrin4_fma_4d(a, chi_base, 26, 27)           # chi_A, chi_B
     a.mov_v(18, 13); a.mov_v(19, 13)
     a.fmls_2d(18, 16, 22); a.fmls_2d(19, 17, 23)
-    a.b("ep4_accum")
 
-    # --- COLD PATH: check if ALL 4 lanes >= 0.05 (ZERO spills, skip Taylor completely!) ---
+    # --- FUSED DUAL-BANK LEG & DERIVATIVE ACCUMULATION (STRAIGHT-LINE FALLTHROUGH!) ---
+    a.label("ep4_accum")
+    a.fmul_2d(20, 14, 2); a.fmul_2d(21, 14, 3)
+    a.fmul_2d(2, 2, 18);  a.fmul_2d(3, 3, 19)
+    a.fmul_2d(28, 0, 20); a.fmul_2d(29, 1, 21)
+
+    a.fmla_2d(4, 28, 22); a.fmla_2d(5, 29, 23)
+
+    a.fmls_2d(20, 28, 12); a.fmls_2d(21, 29, 12)
+    a.fmul_2d(30, 28, 14); a.fmul_2d(31, 29, 14)
+
+    a.fmul_2d(18, 30, 24); a.fmul_2d(19, 31, 25)
+    a.fmla_2d(6, 20, 22);  a.fmla_2d(7, 21, 23)
+    a.fsub_2d(6, 6, 18);   a.fsub_2d(7, 7, 19)
+
+    a.ld1r_2d_post(15, 3)  # pdt, x3 += 8
+    a.fmul_2d(16, 15, 2);  a.fmul_2d(17, 15, 3)
+    a.fadd_2d(12, 12, 14)
+    a.fadd_2d(8, 8, 16);   a.fadd_2d(9, 9, 17)
+    a.fmls_2d(10, 12, 16); a.fmls_2d(11, 12, 17)
+
+    # Check scalar acc[j] == 0 (straight-line fallthrough on 40/41 = 97.6% of intervals)
+    a.ldr_x_post(9, 2, 8)
+    a.cbnz(9, "ep4_acc_nz")
+
+    # Fast acc == 0 path: straight-line into fused subs + b.ne back-edge (1-branch loop!)
+    a.fadd_2d(8, 8, 18);   a.fadd_2d(9, 9, 19)
+    a.fmul_2d(20, 20, 14); a.fmul_2d(21, 21, 14)
+    a.fmul_2d(30, 30, 14); a.fmul_2d(31, 31, 14)
+    a.fmla_2d(10, 20, 24); a.fmla_2d(11, 21, 25)
+    a.fmls_2d(10, 30, 26); a.fmls_2d(11, 31, 27)
+
+    a.label("ep4_next")
+    a.subs_imm(4, 4, 1)
+    a.b_cond("ne", "ep4_loop")
+
+    a.ldp_x_post(LR, 29, SP, 16)
+    a.ret()
+
+    # --- OUT-OF-LINE COLD BLOCKS FOR _eval_pillar_4d ---
+    a.label("ep4_acc_nz")
+    a.dup_2d_gpr(15, 9)
+    a.fmul_2d(22, 15, 22); a.fmul_2d(23, 15, 23)
+    a.fmla_2d(22, 14, 24); a.fmla_2d(23, 14, 25)
+    a.fmul_2d(24, 15, 24); a.fmul_2d(25, 15, 25)
+    a.fmla_2d(24, 14, 26); a.fmla_2d(25, 14, 27)
+    a.fmla_2d(8, 28, 22);  a.fmla_2d(9, 29, 23)
+    a.fmla_2d(10, 20, 22); a.fmla_2d(11, 21, 23)
+    a.fmls_2d(10, 30, 24); a.fmls_2d(11, 31, 25)
+    a.b("ep4_next")
+
     a.label("ep4_slow")
     a.fmin_2d(20, 18, 19); a.fminp_d(20, 20)
     a.fcmp_d(20, 21)
     a.b_cond("lt", "ep4_mixed")
 
-    # ALL 4 LANES >= 0.05: pure dual-bank _exp_4d + closed form (ZERO stack spills!)
     a.fneg_2d(18, 16); a.fneg_2d(19, 17); a.bl("_exp_4d")
-    a.fdiv_2d(28, 13, 16); a.fdiv_2d(29, 13, 17)  # inv_u_A, inv_u_B
+    a.fdiv_2d(28, 13, 16); a.fdiv_2d(29, 13, 17)
     a.fsub_2d(22, 13, 18); a.fsub_2d(23, 13, 19)
-    a.fmul_2d(22, 22, 28); a.fmul_2d(23, 23, 29)  # phi1
+    a.fmul_2d(22, 22, 28); a.fmul_2d(23, 23, 29)
     a.fsub_2d(24, 22, 18); a.fsub_2d(25, 23, 19)
-    a.fmul_2d(24, 24, 28); a.fmul_2d(25, 25, 29)  # psi
+    a.fmul_2d(24, 24, 28); a.fmul_2d(25, 25, 29)
     a.fadd_2d(26, 24, 24); a.fadd_2d(27, 25, 25)
     a.fsub_2d(26, 26, 18); a.fsub_2d(27, 27, 19)
-    a.fmul_2d(26, 26, 28); a.fmul_2d(27, 27, 29)  # chi
+    a.fmul_2d(26, 26, 28); a.fmul_2d(27, 27, 29)
     a.b("ep4_accum")
 
-    # MIXED LANES (some < 0.05, some >= 0.05): compute both and blend per-lane
     a.label("ep4_mixed")
     a.sub_imm(SP, SP, 128)
     a.fmul_2d(18, 16, 16); a.fmul_2d(19, 17, 17)
     a.fmul_2d(20, 18, 18); a.fmul_2d(21, 19, 19)
-    _emit_estrin7_4d(a, phi_base, 22, 23); a.stp_q(22, 23, SP, 0)
-    _emit_estrin7_4d(a, psi_base, 24, 25); a.stp_q(24, 25, SP, 32)
+    _emit_estrin7_fma_4d(a, phi_base, 22, 23, 24, 25); a.stp_q(22, 23, SP, 0)
+    _emit_estrin7_fma_4d(a, psi_base, 24, 25, 26, 27); a.stp_q(24, 25, SP, 32)
     _emit_estrin7_4d(a, chi_base, 26, 27); a.stp_q(26, 27, SP, 64)
     a.mov_v(18, 13); a.mov_v(19, 13)
     a.fmls_2d(18, 16, 22); a.fmls_2d(19, 17, 23)
@@ -2261,67 +2317,7 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.ldp_q(28, 29, SP, 64); a.bit_v(26, 28, 20); a.bit_v(27, 29, 21)
     a.ldp_q(28, 29, SP, 96); a.bit_v(18, 28, 20); a.bit_v(19, 29, 21)
     a.add_imm(SP, SP, 128)
-
-    # --- FUSED DUAL-BANK LEG & DERIVATIVE ACCUMULATION (ZERO SPILLS!) ---
-    a.label("ep4_accum")
-    # dt_p = dt * p -> v20, v21; p = p * e -> v2, v3 (in-place!); ld_p = lam * dt_p -> v28, v29
-    a.fmul_2d(20, 14, 2); a.fmul_2d(21, 14, 3)
-    a.fmul_2d(2, 2, 18);  a.fmul_2d(3, 3, 19)
-    a.fmul_2d(28, 0, 20); a.fmul_2d(29, 1, 21)
-
-    # prot += ld_p * phi1
-    a.fmla_2d(4, 28, 22); a.fmla_2d(5, 29, 23)
-
-    # w1 = dt_p * (1 - lam*tau) = dt_p - ld_p * tau -> v20, v21 (in-place, zero mov!)
-    a.fmls_2d(20, 28, 12); a.fmls_2d(21, 29, 12)
-    # w2 = ld_p * dt -> v30, v31
-    a.fmul_2d(30, 28, 14); a.fmul_2d(31, 29, 14)
-
-    # dprot += w1 * phi1 - w2 * psi (share t_psi = w2 * psi -> v18, v19!)
-    a.fmul_2d(18, 30, 24); a.fmul_2d(19, 31, 25)
-    a.fmla_2d(6, 20, 22);  a.fmla_2d(7, 21, 23)
-    a.fsub_2d(6, 6, 18);   a.fsub_2d(7, 7, 19)
-
-    # fee = pdt * p1 -> v16, v17; tau += dt -> v12
-    a.ld1r_2d_post(15, 3)  # pdt, x3 += 8
-    a.fmul_2d(16, 15, 2);  a.fmul_2d(17, 15, 3)
-    a.fadd_2d(12, 12, 14)
-    a.fadd_2d(8, 8, 16);   a.fadd_2d(9, 9, 17)
-    a.fmls_2d(10, 12, 16); a.fmls_2d(11, 12, 17)
-
-    # Check scalar acc[j] == 0 (true on 40/41 = 97.6% of standard IMM intervals)
-    a.ldr_x(9, 2, 0)
-    a.add_imm(2, 2, 8)
-    a.cbnz(9, "ep4_acc_nz")
-
-    # Fast acc == 0 path: AoD = w2*psi (already in v18,v19!), dAoD = (w1*dt)*psi - (w2*dt)*chi
-    a.fadd_2d(8, 8, 18);   a.fadd_2d(9, 9, 19)
-    a.fmul_2d(20, 20, 14); a.fmul_2d(21, 21, 14)  # w1 * dt
-    a.fmul_2d(30, 30, 14); a.fmul_2d(31, 31, 14)  # w2 * dt
-    a.fmla_2d(10, 20, 24); a.fmla_2d(11, 21, 25)
-    a.fmls_2d(10, 30, 26); a.fmls_2d(11, 31, 27)
-    a.b("ep4_next")
-
-    # General acc != 0 path (e.g., split first quarter [1/12, 0.25])
-    a.label("ep4_acc_nz")
-    a.dup_2d_gpr(15, 9)    # acc duplicated in v15
-    # a_phi_d_psi = acc*phi1 + dt*psi -> v22, v23
-    # a_psi_d_chi = acc*psi  + dt*chi -> v24, v25
-    a.fmul_2d(22, 15, 22); a.fmul_2d(23, 15, 23)
-    a.fmla_2d(22, 14, 24); a.fmla_2d(23, 14, 25)
-    a.fmul_2d(24, 15, 24); a.fmul_2d(25, 15, 25)
-    a.fmla_2d(24, 14, 26); a.fmla_2d(25, 14, 27)
-    # rpv += ld_p * a_phi_d_psi; drpv += w1 * a_phi_d_psi - w2 * a_psi_d_chi
-    a.fmla_2d(8, 28, 22);  a.fmla_2d(9, 29, 23)
-    a.fmla_2d(10, 20, 22); a.fmla_2d(11, 21, 23)
-    a.fmls_2d(10, 30, 24); a.fmls_2d(11, 31, 25)
-
-    a.label("ep4_next")
-    a.sub_imm(4, 4, 1)
-    a.cbnz(4, "ep4_loop")
-
-    a.ldp_x_post(LR, 29, SP, 16)
-    a.ret()
+    a.b("ep4_accum")
 
     # ==================================================================
     # SUBROUTINE: _eval_pillar_f0_4d (lam == 0 exact discount-only rpv01)
@@ -2346,23 +2342,23 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
 
     a.fmul_2d(18, 16, 16); a.fmul_2d(19, 17, 17)
     a.fmul_2d(20, 18, 18); a.fmul_2d(21, 19, 19)
-    _emit_estrin7_4d(a, phi_base, 22, 23)
+    _emit_estrin7_fma_4d(a, phi_base, 22, 23, 24, 25)
     a.mov_v(18, 13); a.mov_v(19, 13)
     a.fmls_2d(18, 16, 22); a.fmls_2d(19, 17, 23)
-    a.b("f0_accum")
-
-    a.label("f0_exp")
-    a.fneg_2d(18, 16); a.fneg_2d(19, 17); a.bl("_exp_4d")
 
     a.label("f0_accum")
     a.ld1r_2d_post(15, 3)
     a.fmul_2d(2, 2, 18); a.fmul_2d(3, 3, 19)
     a.fmla_2d(8, 15, 2); a.fmla_2d(9, 15, 3)
-    a.sub_imm(4, 4, 1)
-    a.cbnz(4, "f0_loop")
+    a.subs_imm(4, 4, 1)
+    a.b_cond("ne", "f0_loop")
 
     a.ldp_x_post(LR, 29, SP, 16)
     a.ret()
+
+    a.label("f0_exp")
+    a.fneg_2d(18, 16); a.fneg_2d(19, 17); a.bl("_exp_4d")
+    a.b("f0_accum")
 
     # ==================================================================
     # SUBROUTINE: _eval_pillar_val_4d (value-only prot & rpv for lam=MAX_HAZARD)
@@ -2388,22 +2384,13 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.fcmp_d(20, 21)
     a.b_cond("lt", "val_small_or_mix")
 
-    # All 4 lanes >= 0.05 (100% of MAX_HAZARD intervals!) -> pure _exp_4d + phi1 + psi only!
+    # All 4 lanes >= 0.05 (100% of MAX_HAZARD intervals!) -> straight-line!
     a.fneg_2d(18, 16); a.fneg_2d(19, 17); a.bl("_exp_4d")
     a.fdiv_2d(28, 13, 16); a.fdiv_2d(29, 13, 17)
     a.fsub_2d(22, 13, 18); a.fsub_2d(23, 13, 19)
     a.fmul_2d(22, 22, 28); a.fmul_2d(23, 23, 29)  # phi1
     a.fsub_2d(24, 22, 18); a.fsub_2d(25, 23, 19)
     a.fmul_2d(24, 24, 28); a.fmul_2d(25, 25, 29)  # psi
-    a.b("val_accum")
-
-    a.label("val_small_or_mix")
-    a.fmul_2d(18, 16, 16); a.fmul_2d(19, 17, 17)
-    a.fmul_2d(20, 18, 18); a.fmul_2d(21, 19, 19)
-    _emit_estrin7_4d(a, phi_base, 22, 23)
-    _emit_estrin6_4d(a, psi_base, 24, 25)
-    a.mov_v(18, 13); a.mov_v(19, 13)
-    a.fmls_2d(18, 16, 22); a.fmls_2d(19, 17, 23)
 
     a.label("val_accum")
     a.fmul_2d(20, 14, 2); a.fmul_2d(21, 14, 3)    # dt * p
@@ -2419,11 +2406,20 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.fmla_2d(22, 14, 24); a.fmla_2d(23, 14, 25)
     a.fmla_2d(8, 28, 22);  a.fmla_2d(9, 29, 23)   # rpv += ld_p * (acc*phi1 + dt*psi)
 
-    a.sub_imm(4, 4, 1)
-    a.cbnz(4, "val_loop")
+    a.subs_imm(4, 4, 1)
+    a.b_cond("ne", "val_loop")
 
     a.ldp_x_post(LR, 29, SP, 16)
     a.ret()
+
+    a.label("val_small_or_mix")
+    a.fmul_2d(18, 16, 16); a.fmul_2d(19, 17, 17)
+    a.fmul_2d(20, 18, 18); a.fmul_2d(21, 19, 19)
+    _emit_estrin7_fma_4d(a, phi_base, 22, 23, 24, 25)
+    _emit_estrin6_fma_4d(a, psi_base, 24, 25, 26, 27)
+    a.mov_v(18, 13); a.mov_v(19, 13)
+    a.fmls_2d(18, 16, 22); a.fmls_2d(19, 17, 23)
+    a.b("val_accum")
 
     # ==================================================================
     # SUBROUTINE: _bootstrap_4d
@@ -2435,14 +2431,14 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     # Preserves x19..x28, SP!
     # ==================================================================
     a.label("_bootstrap_4d")
-    # Save x19..x27, LR, FP (12 regs = 96 bytes -> caller SP = x29 = SP + 96!)
-    a.stp_x_pre(29, LR, SP, -96)
+    # Save x19..x27, LR, FP + 5 hoisted pillar-slice arg slots (144 bytes -> caller SP = x29 = SP + 144!)
+    a.stp_x_pre(29, LR, SP, -144)
     a.str_x(19, SP, 16); a.str_x(20, SP, 24)
     a.str_x(21, SP, 32); a.str_x(22, SP, 40)
     a.str_x(23, SP, 48); a.str_x(24, SP, 56)
     a.str_x(25, SP, 64); a.str_x(26, SP, 72)
     a.str_x(27, SP, 80)
-    a.add_imm(29, SP, 96)  # x29 = caller's SP!
+    a.add_imm(29, SP, 144)  # x29 = caller's SP!
 
     # Assign callee-saved regs inside _bootstrap_4d:
     #   x19=r_base, x20=s_base, x21=k, x22=end_p
@@ -2454,33 +2450,46 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.mov_reg(27, 8)
 
     def ldp_csp(vt1: int, vt2: int, off: int, tmp: int = 9) -> None:
-        a.add_sp_big(tmp, 29, off)
-        a.ldp_q(vt1, vt2, tmp, 0)
+        if off <= 1008:
+            a.ldp_q(vt1, vt2, 29, off)
+        else:
+            a.add_sp_big(tmp, 29, off)
+            a.ldp_q(vt1, vt2, tmp, 0)
 
     def stp_csp(vt1: int, vt2: int, off: int, tmp: int = 9) -> None:
-        a.add_sp_big(tmp, 29, off)
-        a.stp_q(vt1, vt2, tmp, 0)
+        if off <= 1008:
+            a.stp_q(vt1, vt2, 29, off)
+        else:
+            a.add_sp_big(tmp, 29, off)
+            a.stp_q(vt1, vt2, tmp, 0)
 
     def prep_ep4_args() -> None:
-        """Load j0 (x10), j1 (x11), set x0..x4 for _eval_pillar_4d."""
-        a.ldr_x(12, 29, S_PEND_PTR)
-        a.movz(10, 0)
-        a.cbz(21, "ep_j0_zero_" + str(a.pc()))
-        a.sub_imm(13, 21, 1)
-        a.add_reg(13, 12, 13, lsl=3)
-        a.ldr_x(10, 13, 0)
-        a.label("ep_j0_zero_" + str(a.pc() - 16))
-        a.add_reg(13, 12, 21, lsl=3)
-        a.ldr_x(11, 13, 0)
-        a.add_reg(0, 19, 10, lsl=5)
-        a.ldr_x(1, 29, S_DT_PTR);  a.add_reg(1, 1, 10, lsl=3)
-        a.ldr_x(2, 29, S_ACC_PTR); a.add_reg(2, 2, 10, lsl=3)
-        a.ldr_x(3, 29, S_PDT_PTR); a.add_reg(3, 3, 10, lsl=3)
-        a.sub_reg(4, 11, 10)
+        """Reload hoisted pillar slice args (x0..x4) from [sp, #96..128]."""
+        a.ldr_x(0, SP, 96)
+        a.ldr_x(1, SP, 104)
+        a.ldr_x(2, SP, 112)
+        a.ldr_x(3, SP, 120)
+        a.ldr_x(4, SP, 128)
 
     a.label("boot_k_loop")
     a.cmp_reg(21, 22)
     a.b_cond("hs", "boot_ok")
+
+    # Hoist pillar slice pointers (x0..x4) ONCE per pillar k into [sp, #96..128]
+    a.ldr_x(12, 29, S_PEND_PTR)
+    a.movz(10, 0)
+    a.cbz(21, "boot_j0_zero")
+    a.sub_imm(13, 21, 1)
+    a.add_reg(13, 12, 13, lsl=3)
+    a.ldr_x(10, 13, 0)
+    a.label("boot_j0_zero")
+    a.add_reg(13, 12, 21, lsl=3)
+    a.ldr_x(11, 13, 0)
+    a.add_reg(0, 19, 10, lsl=5); a.str_x(0, SP, 96)
+    a.ldr_x(1, 29, S_DT_PTR);  a.add_reg(1, 1, 10, lsl=3); a.str_x(1, SP, 104)
+    a.ldr_x(2, 29, S_ACC_PTR); a.add_reg(2, 2, 10, lsl=3); a.str_x(2, SP, 112)
+    a.ldr_x(3, 29, S_PDT_PTR); a.add_reg(3, 3, 10, lsl=3); a.str_x(3, SP, 120)
+    a.sub_reg(4, 11, 10); a.str_x(4, SP, 128)
 
     # Load sk = s_base[k] -> store in B_BOOT_SK
     a.add_reg(9, 20, 21, lsl=5)
@@ -2683,7 +2692,7 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
     a.ldr_x(23, SP, 48); a.ldr_x(24, SP, 56)
     a.ldr_x(25, SP, 64); a.ldr_x(26, SP, 72)
     a.ldr_x(27, SP, 80)
-    a.ldp_x_post(29, LR, SP, 96)
+    a.ldp_x_post(29, LR, SP, 144)
     a.ret()
 
     # ==================================================================
@@ -2766,6 +2775,60 @@ def build_cds_arm64(out_path: Path = OUT_BIN) -> int:
         f"({len(a.insns)} insns = {len(code_bytes):,} B code, {len(const_bytes):,} B consts)"
     )
     return final_size
+
+
+def _emit_estrin7_fma_4d(a: Arm64Asm, base_off: int, dst_a: int, dst_b: int, m_a: int, m_b: int) -> None:
+    """Pure-FMA Estrin-7 matching C vfmaq_f64 order: (c0+c1*u) + u2*(c2+c3*u) + u4*((c4+c5*u)+u2*(c6+c7*u))."""
+    a.ldp_q(28, 29, 28, base_off + 6 * 16)
+    a.mov_v(m_a, 28); a.mov_v(m_b, 28)
+    a.fmla_2d(m_a, 16, 29); a.fmla_2d(m_b, 17, 29)
+    a.ldp_q(28, 29, 28, base_off + 4 * 16)
+    a.mov_v(30, 28)
+    a.fmla_2d(28, 16, 29); a.fmla_2d(30, 17, 29)
+    a.fmla_2d(28, 18, m_a); a.fmla_2d(30, 19, m_b)
+
+    a.ldp_q(m_a, 29, 28, base_off + 2 * 16)
+    a.mov_v(m_b, m_a)
+    a.fmla_2d(m_a, 16, 29); a.fmla_2d(m_b, 17, 29)
+
+    a.ldp_q(dst_a, 29, 28, base_off + 0 * 16)
+    a.mov_v(dst_b, dst_a)
+    a.fmla_2d(dst_a, 16, 29); a.fmla_2d(dst_b, 17, 29)
+    a.fmla_2d(dst_a, 18, m_a); a.fmla_2d(dst_b, 19, m_b)
+    a.fmla_2d(dst_a, 20, 28); a.fmla_2d(dst_b, 21, 30)
+
+
+def _emit_estrin6_fma_4d(a: Arm64Asm, base_off: int, dst_a: int, dst_b: int, m_a: int, m_b: int) -> None:
+    """Pure-FMA Estrin-6 matching C vfmaq_f64 order."""
+    a.ldp_q(28, 29, 28, base_off + 4 * 16)
+    a.ldr_q(31, 28, base_off + 6 * 16)
+    a.mov_v(30, 28)
+    a.fmla_2d(28, 16, 29); a.fmla_2d(30, 17, 29)
+    a.fmla_2d(28, 18, 31); a.fmla_2d(30, 19, 31)
+
+    a.ldp_q(m_a, 29, 28, base_off + 2 * 16)
+    a.mov_v(m_b, m_a)
+    a.fmla_2d(m_a, 16, 29); a.fmla_2d(m_b, 17, 29)
+
+    a.ldp_q(dst_a, 29, 28, base_off + 0 * 16)
+    a.mov_v(dst_b, dst_a)
+    a.fmla_2d(dst_a, 16, 29); a.fmla_2d(dst_b, 17, 29)
+    a.fmla_2d(dst_a, 18, m_a); a.fmla_2d(dst_b, 19, m_b)
+    a.fmla_2d(dst_a, 20, 28); a.fmla_2d(dst_b, 21, 30)
+
+
+def _emit_estrin4_fma_4d(a: Arm64Asm, base_off: int, dst_a: int, dst_b: int) -> None:
+    """Pure-FMA Estrin-4 matching C vfmaq_f64 order."""
+    a.ldp_q(28, 29, 28, base_off + 2 * 16)
+    a.ldr_q(31, 28, base_off + 4 * 16)
+    a.mov_v(30, 28)
+    a.fmla_2d(28, 16, 29); a.fmla_2d(30, 17, 29)
+    a.fmla_2d(28, 18, 31); a.fmla_2d(30, 19, 31)
+
+    a.ldp_q(dst_a, 29, 28, base_off + 0 * 16)
+    a.mov_v(dst_b, dst_a)
+    a.fmla_2d(dst_a, 16, 29); a.fmla_2d(dst_b, 17, 29)
+    a.fmla_2d(dst_a, 18, 28); a.fmla_2d(dst_b, 19, 30)
 
 
 def _emit_estrin7_4d(a: Arm64Asm, base_off: int, dst_a: int, dst_b: int) -> None:
